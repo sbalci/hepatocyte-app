@@ -1,3 +1,4 @@
+import argparse
 import os
 from typing import Optional, Union, List
 
@@ -9,7 +10,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from data_processor import AbstractImageProcessor, WholeSlideImageProcessor
-from segmentation.visualizer import PredictVisualizer
+from visualizer import PredictVisualizer
 
 
 class WSISegmentationPipeline:
@@ -138,25 +139,22 @@ class WSISegmentationStreamlitPipeline(WSISegmentationPipeline):
         return masks
 
 
-if __name__ == '__main__':
+def main():
+    parser = argparse.ArgumentParser(description='WSI Segmentation Pipeline')
+    parser.add_argument('--wsi-path', type=str)
+    parser.add_argument('--save-path', type=str)
+    args = parser.parse_args()
     # Init model
     model_path = r"C:\Users\melik\PycharmProjects\hepatocyte-train\weights\segformer-mit_b5-jit.pth"
     seg_former = torch.jit.load(model_path, map_location='cpu')
     seg_former.eval()
 
     # Init data processor
-    path_to_image = os.path.abspath(
-        r"E:\Данные\11783-23.tif"
-    )
-    path_to_mask = os.path.abspath(
-        r"E:\Predict\11783-23"
-    )
     to_gray_transforms = A.Compose([A.ToGray(p=1.0, method="weighted_average")])
     wsi_processor = WholeSlideImageProcessor(
-        file_path=path_to_image,
+        file_path=args.wsi_path,
         patch_size=512,
         transforms=to_gray_transforms)
-
     # Init visualizer
     class_names = [
         'background',
@@ -171,7 +169,6 @@ if __name__ == '__main__':
         3: (1.0, 0.9, 0.3),  # желтый
     }
     visualizer = PredictVisualizer(class_colors=class_colors, class_names=class_names)
-
     # Run pipeline
     pipe = WSISegmentationPipeline(
         model=seg_former,
@@ -179,5 +176,9 @@ if __name__ == '__main__':
         predict_visualizer=visualizer
     )
     pipe.patched_segment(
-        patches_save_dir=path_to_mask
+        patches_save_dir=args.save_path
     )
+
+
+if __name__ == '__main__':
+    main()
