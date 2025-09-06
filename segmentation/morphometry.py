@@ -1,132 +1,97 @@
-import math
-import os.path
-from typing import Dict, Union
-from enum import Enum
+import argparse
+import os
+from typing import List, Dict
 
-from PIL import Image
-from scipy import ndimage
-import pandas as pd
+import cv2
 import numpy as np
+import pandas as pd
+from PIL import Image
+import albumentations as A
+from tqdm import tqdm
 
 
-class Color(Enum):
-    TRANSPARENT = (0, 0, 0, 256)
-    RED = (255, 0, 0, 128)
-    GREEN = (0, 255, 0, 128)
-    BLUE = (0, 0, 255, 128)
-    YELLOW = (255, 255, 0, 128)
-    MAGENTA = (255, 0, 255, 128)
-    CYAN = (0, 255, 255, 128)
-    BLACK = (0, 0, 0, 128)
+def fill_holes_closing(binary_mask: np.ndarray, kernel_size: int = 25) -> np.ndarray:
+    """
+    Заполняет дырки в бинарной маске с помощью морфологической операции закрытия.
+
+    :param binary_mask: Входная бинарная маска (значения 0 или 255). Должна быть одноканальной.
+    :param kernel_size: Размер ядра для морфологической операции.
+                        Нечетное число. Чем больше ядро, тем большие дыры будут заполнены.
+    :return: Маска с заполненными дырами.
+    """
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    filled_mask = cv2.morphologyEx(binary_mask.astype('uint8'), cv2.MORPH_CLOSE, kernel)
+    return filled_mask
 
 
 class MorphometryCalculator:
-    def __init__(self, idx2label: Dict):
-        self.idx2label = idx2label
-        self.colors = [Color.TRANSPARENT, Color.RED, Color.GREEN, Color.BLUE,
-                       Color.YELLOW, Color.MAGENTA, Color.CYAN, Color.BLACK]
+    """Utility class to compute morphometry statistics from results of segmentation module"""
+    def __init__(self, idx2class: Dict[int, str]):
+        self.idx2class = idx2class
 
-    def compute_morphometry(
-            self,
-            mask: Union[str, np.ndarray, Image.Image],
-            export_results: bool = False,
-            report_path: str = 'morphometry.xlsx') -> Dict[str, int]:
-        """Computes number of cells of every type in mask."""
-        if isinstance(mask, list):
-            mask_list = mask
-        else:
-            mask_list = [mask]
+    def compute_morphometry(self, image_dir: str, mask_dir: str, report_path: str):
+        """Main method to compute morphometry statistics.
 
-        cell_counts = {}
-        for idx, label in self.idx2label.items():
-            if idx == 0:
-                continue  # ignore background
-            cell_counts[label] = 0
+        Args:
+            image_dir (str) - directory with tissue patches.
+            mask_dir (str) - directory with segmented masks.
+            report_path (str) - path to .xlsx file with morphometry statistics.
+        """
+        if not (os.path.exists(image_dir) and os.path.exists(mask_dir)):
+            raise FileNotFoundError('No such directory')
+        tissue_area = self.compute_tissue_area(image_dir)
+        classes_area = self.compute_class_area(mask_dir, list(self.idx2class.keys()))
+        percentages = {idx: value / tissue_area for idx, value in classes_area.items()}
+        named_percentages = {self.idx2class[idx]: percent for idx, percent in percentages.items()}
+        self.to_excel(named_percentages, report_path)
 
-        for mask_item in mask_list:
-            curr_mask = self._to_numpy_mask(mask_item)
-            for idx, label in self.idx2label.items():
-                if idx == 0:
-                    continue
-                label_mask = self.__extract_layer(curr_mask, idx)
-                _, num_cells = ndimage.label(label_mask)
-                cell_counts[label] += num_cells
+    def compute_tissue_area(self, path: str):
+        paths = [os.path.join(path, file) for file in os.listdir(path)]
+        to_gray_tfs = A.Compose([A.ToGray(num_output_channels=1, method='weighted_average', p=1)])
+        total_tissue_area = 0
+        for path in tqdm(paths):
+            patch = to_gray_tfs(image=np.array(Image.open(path))[:, :, :3])
+            patch = patch['image']
+            tissue = np.where(patch > 220, 0, 1)
+            processed_tissue = fill_holes_closing(tissue, kernel_size=50)
+            total_tissue_area += (processed_tissue == 1).sum()
+        return int(total_tissue_area)
 
-        total_cells = sum(cell_counts.values())
-        results = {}
-        for label, count in cell_counts.items():
-            percent = round(100.0 * count / total_cells if total_cells > 0 else 0.0)
-            results[label] = {"Количество": int(count), "Процент": percent}
+    def compute_class_area(self, path: str, class_indexes: List[int]):
+        paths = [os.path.join(path, file) for file in os.listdir(path)]
+        stats = {idx: 0 for idx in class_indexes}
+        for path in tqdm(paths):
+            mask = np.array(Image.open(path))
+            for idx in class_indexes:
+                stats[idx] += int(np.where(mask == idx, 1, 0).sum())
+        return stats
 
-        if export_results:
-            self.export_results(results, report_path)
-        return results
+    def to_excel(self, data: Dict[str, float], path: str):
+        data['Total'] = sum(list(data.values()))
+        df = pd.DataFrame(
+            data={
+                'Class': list(data.keys()),
+                'Area, %': list(data.values())
+            }
+        )
+        with pd.ExcelWriter(path) as writer:
+            df.to_excel(writer)
 
-    def _to_numpy_mask(self, mask_item):
-        if isinstance(mask_item, str):
-            return np.array(Image.open(mask_item))
-        elif isinstance(mask_item, Image.Image):
-            return np.array(mask_item)
-        elif isinstance(mask_item, np.ndarray):
-            return mask_item
-        else:
-            raise TypeError(
-                "Mask items must be a path to an image (str), a PIL.Image.Image instance, or a numpy.ndarray, "
-                f"but got type {type(mask_item).__name__}."
-            )
 
-    def __extract_layer(self, mask, idx):
-        layer_mask = np.isin(mask, [idx])
-        res_matrix = np.zeros_like(mask)
-        res_matrix[layer_mask] = mask[layer_mask]
-        return res_matrix
-
-    def export_results(self, stats: Dict[str, int], file_name: str):
-        counts = [stat['Количество'] for stat in stats.values()]
-        percents = [stat['Процент'] for stat in stats.values()]
-        df = pd.DataFrame({'Класс': stats.keys(), 'Количество': counts, 'Процент': percents})
-        df.to_excel(file_name, index=False)
+def main():
+    parser = argparse.ArgumentParser(description='Compute morphometry.')
+    parser.add_argument('--image-dir', type=str)
+    parser.add_argument('--mask-dir', type=str)
+    parser.add_argument('--report-path', type=str)
+    args = parser.parse_args()
+    index_name_mapping = {1: 'Non nuclear cells', 2: 'Normal cells', 3: 'Steatosis'}
+    mc = MorphometryCalculator(index_name_mapping)
+    mc.compute_morphometry(
+        image_dir=args.image_dir,
+        mask_dir=args.mask_dir,
+        report_path=args.report_path
+    )
 
 
 if __name__ == '__main__':
-    idx2label = {
-        0: '_background_',
-        1: 'Безъядерные клетки',
-        2: 'Нормальные клетки',
-        3: 'Жировые клетки',
-    }
-    folders = [
-        'D:\\hepatocyte_test_data\\Старое\\10432_19_0',
-        'D:\\hepatocyte_test_data\\Старое\\10432_19_1',
-        'D:\\hepatocyte_test_data\\Старое\\10432_19_2',
-        'D:\\hepatocyte_test_data\\Старое\\10432_19_4',
-        'D:\\hepatocyte_test_data\\Старое\\10432_19_5',
-        'D:\\hepatocyte_test_data\\Старое\\13504_18_0',
-        'D:\\hepatocyte_test_data\\Старое\\13504_18_12',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_0',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_10',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_13',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_16',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_19_2',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_3',
-        # 'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_4',
-        'D:\\hepatocyte_test_data\\Старое\\7939_20_310320201319_7',
-        'D:\\hepatocyte_test_data\\Старое\\8681_20_140420201105_0',
-        'D:\\hepatocyte_test_data\\Старое\\8681_20_140420201105_10',
-        'D:\\hepatocyte_test_data\\Старое\\8681_20_140420201105_12',
-        'D:\\hepatocyte_test_data\\Старое\\8681_20_140420201105_2',
-        'D:\\hepatocyte_test_data\\Старое\\8681_20_140420201105_4',
-        'D:\\hepatocyte_test_data\\Старое\\9213_20_140420201107_0',
-        'D:\\hepatocyte_test_data\\Старое\\9213_20_140420201107_2',
-        'D:\\hepatocyte_test_data\\Старое\\9213_20_140420201107_4',
-        'D:\\hepatocyte_test_data\\Старое\\9213_20_140420201107_6'
-    ]
-    for folder in folders:
-        try:
-            mask = os.path.join(folder, 'predict.png')
-            path_to_save = os.path.join(folder, 'morphometry.xlsx')  #r"D:\hepatocyte_test_data\Новое\120550-8112\morphometry.xlsx"
-            morph_calculator = MorphometryCalculator(idx2label)
-            morph_calculator.compute_morphometry(mask, export_results=True, report_path=path_to_save)
-            print(f"success on {folder}")
-        except:
-            print(f"error on {folder}")
+    main()
