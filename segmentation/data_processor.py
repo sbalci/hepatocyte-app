@@ -63,7 +63,7 @@ class StandardImageProcessor(AbstractImageProcessor):
                 # Координаты для вырезания патча
                 box = (x, y, x + self.patch_size, y + self.patch_size)
                 patch = self.image.crop(box)
-                patch = torch.from_numpy(np.array(patch))
+                patch = np.array(patch)[:, :, :3]
                 if self.transforms:
                     patch = self.transforms(image=patch)['image']
                 yield patch, (x, y)
@@ -92,12 +92,10 @@ class WholeSlideImageProcessor(AbstractImageProcessor):
         return self.slide.level_dimensions[0]
 
     def get_patches(self):
+        # TODO add macro region check
         for y in range(0, self.height, self.stride):
             for x in range(0, self.width, self.stride):
-                # openslide считывает регион, не загружая весь файл
-                # read_region(location, level, size)
                 patch = self.slide.read_region((x, y), self.level, (self.patch_size, self.patch_size))
-                # read_region возвращает RGBA, конвертируем в RGB для совместимости
                 patch = patch.convert("RGB")
                 patch = np.array(patch)
                 if self.transforms:
@@ -107,9 +105,3 @@ class WholeSlideImageProcessor(AbstractImageProcessor):
     def close(self):
         if hasattr(self, 'slide') and self.slide:
             self.slide.close()
-
-
-if __name__ == '__main__':
-    path_to_wsi = os.path.abspath(r"E:\Данные\33352-17.tif")
-    wsi_patch_processor = WholeSlideImageProcessor(file_path=path_to_wsi, patch_size=512)
-    print(wsi_patch_processor._get_dimensions()[0] // 512 * wsi_patch_processor._get_dimensions()[1] // 512)

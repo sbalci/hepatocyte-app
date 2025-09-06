@@ -2,6 +2,7 @@ from typing import Tuple, Dict, List
 
 import numpy as np
 from matplotlib import pyplot as plt
+from PIL import Image
 
 
 class PredictVisualizer:
@@ -51,18 +52,3 @@ class PredictVisualizer:
             color_mask[m, :3] = color
             color_mask[m, 3] = 0 if idx == 0 else 1
         return color_mask
-
-
-if __name__ == '__main__':
-    class_names = [
-        'background',
-        'Non nuclear cells',
-        'Normal cells',
-        'Steatosis',
-    ]
-    class_colors = {
-        0: (0.0, 0.0, 0.0),  # фон
-        1: (0.8, 0.2, 0.2),  # красный
-        2: (0.3, 0.7, 0.3),  # зелёный
-        3: (1.0, 0.9, 0.3),  # желтый
-    }
