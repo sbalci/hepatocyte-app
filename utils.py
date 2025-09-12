@@ -160,42 +160,6 @@ def blend_image_mask(image: Image, mask: Image) -> Image:
     return blended
 
 
-def plot_segmented_mask(image, mask, *, dpi=800, filename='predict.png', show=True,
-                        add_legend=True):
-    class_names = [
-        'Фон',
-        'Безъядерные клетки',
-        'Нормальные клетки',
-        'Клетки с жировым \nперерождением',
-    ]
-
-    class_colors = {
-        0: (0.0, 0.0, 0.0),  # черный – фон
-        1: (0.90, 0.10, 0.14),  # ярко-красный
-        2: (0.12, 0.25, 0.89),  # чисто-синий
-        3: (0.55, 0.02, 0.82),  # насыщенно-фиолетовый
-    }
-    color_mask = colorify_mask(mask, class_colors)
-    h, w = round(image.shape[0] / 1e3), round(image.shape[1] / 1e3)
-    fig, ax = plt.subplots(1, 1, figsize=(w, h), gridspec_kw={'wspace': 0.05, 'hspace': 0.05})
-    ax.imshow(image)
-    ax.imshow(color_mask, alpha=0.6)
-    ax.axis('off')
-
-    legend_elements = [
-        plt.Line2D([0], [0], marker='o', color='w', label=class_names[i],
-                   markerfacecolor=class_colors[i], markersize=15)
-        for i in range(1, len(class_names))
-    ]
-    if add_legend:
-        fig.legend(handles=legend_elements, loc='lower center', ncol=1, bbox_to_anchor=(0.5, -0.0), fontsize=6)
-    plt.savefig(filename, dpi=dpi)
-    if show:
-        plt.show()
-    else:
-        plt.close()
-
-
 def colorify_mask(mask, class_colors):
     h, w = mask.shape
     color_mask = np.zeros((h, w, 4))

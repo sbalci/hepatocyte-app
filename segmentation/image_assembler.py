@@ -7,7 +7,7 @@ from PIL import Image
 
 class ImageAssembler:
     """
-    A class to assemble image patches from a folder into multiple fixed-size
+    A class to assemble image output from a folder into multiple fixed-size
     canvas tiles, suitable for very large images.
 
     Patches are expected to have their top-left coordinates embedded in their filenames
@@ -15,13 +15,13 @@ class ImageAssembler:
     """
 
     def __init__(self, patch_folder: str, total_image_width: int, total_image_height: int,
-                 tile_size: int, background_color: tuple[int, int, int] = (255, 255, 255)):
+                 tile_size: int, background_color: tuple[int, int, int] = (0, 0, 0)):
         """
-        Initializes the ImageAssembler with the folder containing patches,
+        Initializes the ImageAssembler with the folder containing output,
         the total logical dimensions of the large image, and the size of each tile.
 
         Args:
-            patch_folder (str): The path to the directory containing image patches.
+            patch_folder (str): The path to the directory containing image output.
             total_image_width (int): The total logical width of the entire image.
             total_image_height (int): The total logical height of the entire image.
             tile_size (int): The side length (in pixels) for each square canvas tile.
@@ -62,7 +62,7 @@ class ImageAssembler:
 
     def assemble_images(self) -> dict[tuple[int, int], Image.Image]:
         """
-        Iterates through the specified patch folder, loads image patches,
+        Iterates through the specified patch folder, loads image output,
         and pastes them onto the appropriate canvas tiles according to the
         coordinates extracted from their filenames.
 
@@ -115,9 +115,9 @@ class ImageAssembler:
                 print(f"  Skipping '{filename}': Does not match the expected filename pattern 'viz_x_y.ext'.")
 
         if processed_patches_count == 0:
-            print("No matching image patches were found or processed in the specified folder.")
+            print("No matching image output were found or processed in the specified folder.")
         else:
-            print(f"Successfully processed {processed_patches_count} patches.")
+            print(f"Successfully processed {processed_patches_count} output.")
 
         return self.canvases
 
@@ -139,18 +139,24 @@ class ImageAssembler:
         print(f"\nSaving {len(self.canvases)} assembled canvas tiles to '{output_directory}'...")
 
         for (tile_idx_x, tile_idx_y), canvas in self.canvases.items():
+            cropped_canvas = self.crop_black_border(canvas)
             output_filepath = os.path.join(output_directory,
                                            f"{base_filename}_{tile_idx_x}_{tile_idx_y}.{format.lower()}")
             try:
-                canvas.save(output_filepath, format=format)
+                cropped_canvas.save(output_filepath, format=format)
                 print(f"  Saved '{os.path.basename(output_filepath)}'")
             except Exception as e:
                 print(f"  Error saving tile ({tile_idx_x},{tile_idx_y}) to '{output_filepath}': {e}")
         print("Saving complete.")
 
+    def crop_black_border(self, img):
+        bbox = img.getbbox()
+        cropped_img = img.crop(bbox)
+        return cropped_img
+
 
 def main():
-    parser = argparse.ArgumentParser(description='Merge patches into')
+    parser = argparse.ArgumentParser(description='Merge output into')
     parser.add_argument('--patch-dir', type=str)
     parser.add_argument('--output-dir', type=str)
     parser.add_argument('--tile-size', default=25_000, type=int)

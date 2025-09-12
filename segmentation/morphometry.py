@@ -29,11 +29,11 @@ class MorphometryCalculator:
     def __init__(self, idx2class: Dict[int, str]):
         self.idx2class = idx2class
 
-    def compute_morphometry(self, image_dir: str, mask_dir: str, report_path: str):
+    def compute_morphometry(self, image_dir: str, mask_dir: str, report_path: str = None):
         """Main method to compute morphometry statistics.
 
         Args:
-            image_dir (str) - directory with tissue patches.
+            image_dir (str) - directory with tissue output.
             mask_dir (str) - directory with segmented masks.
             report_path (str) - path to .xlsx file with morphometry statistics.
         """
@@ -94,4 +94,26 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    # main()
+    index_name_mapping = {1: 'Non nuclear cells', 2: 'Normal cells', 3: 'Steatosis'}
+    mc = MorphometryCalculator(index_name_mapping)
+    paths = [
+        # ('E:\\Predict\\37426-23\\visual\\output', "E:\\Predict\\37426-23\\predict\\output", "E:\\Predict\\37426-23\\area_morphometry.xlsx"),
+        # ('E:\\Predict\\5278-23\\visual\\output', "E:\\Predict\\5278-23\\predict\\output", "E:\\Predict\\5278-23\\area_morphometry.xlsx"),
+        # ('E:\\Predict\\29129-23\\visual\\output', "E:\\Predict\\29129-23\\predict\\output", "E:\\Predict\\29129-23\\area_morphometry.xlsx"),
+        # ('E:\\Predict\\32868-23\\visual\\output', "E:\\Predict\\32868-23\\predict\\output", "E:\\Predict\\32868-23\\area_morphometry.xlsx"),
+        # ('E:\\Predict\\17420-23\\visual\\output', "E:\\Predict\\17420-23\\predict\\output", "E:\\Predict\\17420-23\\area_morphometry.xlsx"),
+
+        ('E:\\Predict\\14022-23\\visual\\output', "E:\\Predict\\14022-23\\predict\\output", "E:\\Predict\\14022-23\\area_morphometry.xlsx"),
+        ('E:\\Predict\\17560-23\\visual\\output', "E:\\Predict\\17560-23\\predict\\output", "E:\\Predict\\17560-23\\area_morphometry.xlsx"),
+        ('E:\\Predict\\33353-17\\visual\\output', "E:\\Predict\\33353-17\\predict\\output", "E:\\Predict\\33353-17\\area_morphometry.xlsx"),
+        ('E:\\Predict\\11783-23\\visual\\output', "E:\\Predict\\11783-23\\predict\\output", "E:\\Predict\\11783-23\\area_morphometry.xlsx"),
+        ('E:\\Predict\\21293-23\\visual\\output', "E:\\Predict\\21293-23\\predict\\output", "E:\\Predict\\21293-23\\area_morphometry.xlsx"),
+        ('E:\\Predict\\33352-17\\visual\\output', "E:\\Predict\\33352-17\\predict\\output", "E:\\Predict\\33352-17\\area_morphometry.xlsx"),
+    ]
+    for image_dir, mask_dir, report_path in paths:
+        mc.compute_morphometry(
+            image_dir=image_dir,
+            mask_dir=mask_dir,
+            report_path=report_path
+        )

@@ -19,7 +19,6 @@ class AbstractImageProcessor(ABC):
     ):
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
-        self.file_path = file_path
         self.width, self.height = self._get_dimensions()
         self.patch_size = patch_size
         if stride is None:
@@ -53,8 +52,11 @@ class StandardImageProcessor(AbstractImageProcessor):
     Реализация процессора для стандартных форматов изображений,
     которые можно загрузить в память целиком.
     """
+    def __init__(self, file_path: str, patch_size: int, *args, **kwargs):
+        self.image = Image.open(file_path)
+        super().__init__(file_path, patch_size, *args, **kwargs)
+
     def _get_dimensions(self) -> tuple[int, int]:
-        self.image = Image.open(self.file_path)
         return self.image.size
 
     def get_patches(self):
@@ -85,10 +87,10 @@ class WholeSlideImageProcessor(AbstractImageProcessor):
             transforms: Optional[albumentations.Compose] = None,
     ):
         self.level = level
+        self.slide = openslide.OpenSlide(file_path)
         super().__init__(file_path, patch_size, stride, transforms)
 
     def _get_dimensions(self) -> tuple[int, int]:
-        self.slide = openslide.OpenSlide(self.file_path)
         return self.slide.level_dimensions[0]
 
     def get_patches(self):
