@@ -9,26 +9,28 @@ from streamlit_image_zoom import image_zoom
 from segmentation.data_processor import StandardImageProcessor
 from segmentation.image_assembler import ImageAssembler
 from segmentation.morphometry import MorphometryCalculator
-from segmentation.pipeline import WSISegmentationStreamlitPipeline
+from segmentation.streamlit_segmentation import WSISegmentationStreamlitPipeline
 from segmentation.visualizer import PredictVisualizer
 from utils import buffer_to_pil, load_model
 
-st.header('HepatocyteAI | Demo')
 
-buffer = st.file_uploader(
-    label='Загрузить изображение для анализа',
-    type='png',
-)
+st.header("HepatocyteAI | Demo")
+
+
 model = load_model('weights/segformer-mit_b5-jit.pth')
+uploader_placeholder = st.empty()
+buffer = uploader_placeholder.file_uploader(
+    label='Загрузить изображение для анализа',
+    type=['png', 'jpeg', 'jpg'],
+)
 
 if buffer:
+    uploader_placeholder.empty()
     pil_image = buffer_to_pil(buffer)
     demo_image_path = 'data/demo/demo-image.jpg'
     pil_image.save(demo_image_path)
-    c1, c2, c3 = st.columns([0.1, 0.8, 0.1])
-    with c2:
-        src_img_placeholder = st.empty()
-        src_img_placeholder.image(pil_image)
+    src_img_placeholder = st.empty()
+    src_img_placeholder.image(pil_image, width=1024)
     _, c2, _ = st.columns(3)
     with c2:
         segment_button_placeholder = st.empty()
@@ -82,12 +84,9 @@ if buffer:
             mask_dir=os.path.join(root, 'predict', 'patches'),
             report_path=os.path.join(root, 'morphometry.xlsx')
         )
-        image_column, stat_column = st.columns([4, 1])
-        with image_column:
+        with st.container(horizontal=True, horizontal_alignment='center'):
             image = Image.open(os.path.join(root, 'assembled', 'assembled_tile_0_0.jpeg'))
-            image_zoom(image, mode='dragmove', keep_resolution=True)
-        with stat_column:
+            image_zoom(image, size=512, mode='dragmove', keep_resolution=True)
             df = pd.read_excel(os.path.join(root, 'morphometry.xlsx'), index_col=0)
             df = df.round(2)
-            df['Area, %'] *= 100
-            st.dataframe(df, hide_index=True)
+            st.dataframe(df, hide_index=False, width='content')
