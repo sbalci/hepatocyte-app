@@ -1,12 +1,13 @@
 import argparse
 import os
-from typing import List, Dict
+from typing import List, Dict, Union
 
 import cv2
 import numpy as np
 import pandas as pd
 from PIL import Image
 import albumentations as A
+from scipy import ndimage
 from tqdm import tqdm
 
 
@@ -42,8 +43,53 @@ class MorphometryCalculator:
         tissue_area = self.compute_tissue_area(image_dir)
         classes_area = self.compute_class_area(mask_dir, list(self.idx2class.keys()))
         percentages = {idx: value / tissue_area for idx, value in classes_area.items()}
-        named_percentages = {self.idx2class[idx]: percent for idx, percent in percentages.items()}
-        self.to_excel(named_percentages, report_path)
+        named_percentages = {self.idx2class[idx]: {'Area, %': round(percent, 2) * 100} for idx, percent in percentages.items()}
+        cell_count = self.compute_cells_number(mask_dir)
+        result = {}
+        for class_name in self.idx2class.values():
+            result[class_name] = cell_count[class_name] | named_percentages[class_name]
+        self.to_excel(result, report_path)
+
+    def compute_cells_number(
+            self,
+            mask_dir: str,
+    ) -> Dict[str, Dict[str, float]]:
+        """Computes number of cells of every type in mask."""
+        paths = [os.path.join(mask_dir, file) for file in os.listdir(mask_dir)]
+        cell_counts = {label: 0 for idx, label in self.idx2class.items() if idx != 0}
+        for path in tqdm(paths):
+            mask = np.array(Image.open(path))
+            for idx, label in self.idx2class.items():
+                if idx == 0:
+                    continue
+                label_mask = self.__extract_layer(mask, idx)
+                _, num_cells = ndimage.label(label_mask)
+                cell_counts[label] += num_cells
+        total_cells = sum(cell_counts.values())
+        cell_count = {}
+        for label, count in cell_counts.items():
+            percent = round(100.0 * count / total_cells if total_cells > 0 else 0.0)
+            cell_count[label] = {"Cells, number": int(count), "Cells, %": percent}
+        return cell_count
+
+    def _to_numpy_mask(self, mask_item):
+        if isinstance(mask_item, str):
+            return np.array(Image.open(mask_item))
+        elif isinstance(mask_item, Image.Image):
+            return np.array(mask_item)
+        elif isinstance(mask_item, np.ndarray):
+            return mask_item
+        else:
+            raise TypeError(
+                "Mask items must be a path to an image (str), a PIL.Image.Image instance, or a numpy.ndarray, "
+                f"but got type {type(mask_item).__name__}."
+            )
+
+    def __extract_layer(self, mask, idx):
+        layer_mask = np.isin(mask, [idx])
+        res_matrix = np.zeros_like(mask)
+        res_matrix[layer_mask] = mask[layer_mask]
+        return res_matrix
 
     def compute_tissue_area(self, path: str):
         paths = [os.path.join(path, file) for file in os.listdir(path)]
@@ -67,15 +113,9 @@ class MorphometryCalculator:
         return stats
 
     def to_excel(self, data: Dict[str, float], path: str):
-        data['Total'] = sum(list(data.values()))
-        df = pd.DataFrame(
-            data={
-                'Class': list(data.keys()),
-                'Area, %': list(data.values())
-            }
-        )
-        with pd.ExcelWriter(path) as writer:
-            df.to_excel(writer)
+        df = pd.DataFrame(data).T
+        df = df.astype(int)
+        df.to_excel(path)
 
 
 def main():
@@ -84,7 +124,7 @@ def main():
     parser.add_argument('--mask-dir', type=str)
     parser.add_argument('--report-path', type=str)
     args = parser.parse_args()
-    index_name_mapping = {1: 'Non nuclear cells', 2: 'Normal cells', 3: 'Steatosis'}
+    index_name_mapping = {1: 'Non nuclear cells', 2: 'Normal cells', 3: 'Steatosis', 4: 'Mesenchymal cells'}
     mc = MorphometryCalculator(index_name_mapping)
     mc.compute_morphometry(
         image_dir=args.image_dir,
@@ -94,26 +134,4 @@ def main():
 
 
 if __name__ == '__main__':
-    # main()
-    index_name_mapping = {1: 'Non nuclear cells', 2: 'Normal cells', 3: 'Steatosis'}
-    mc = MorphometryCalculator(index_name_mapping)
-    paths = [
-        # ('E:\\Predict\\37426-23\\visual\\output', "E:\\Predict\\37426-23\\predict\\output", "E:\\Predict\\37426-23\\area_morphometry.xlsx"),
-        # ('E:\\Predict\\5278-23\\visual\\output', "E:\\Predict\\5278-23\\predict\\output", "E:\\Predict\\5278-23\\area_morphometry.xlsx"),
-        # ('E:\\Predict\\29129-23\\visual\\output', "E:\\Predict\\29129-23\\predict\\output", "E:\\Predict\\29129-23\\area_morphometry.xlsx"),
-        # ('E:\\Predict\\32868-23\\visual\\output', "E:\\Predict\\32868-23\\predict\\output", "E:\\Predict\\32868-23\\area_morphometry.xlsx"),
-        # ('E:\\Predict\\17420-23\\visual\\output', "E:\\Predict\\17420-23\\predict\\output", "E:\\Predict\\17420-23\\area_morphometry.xlsx"),
-
-        ('E:\\Predict\\14022-23\\visual\\output', "E:\\Predict\\14022-23\\predict\\output", "E:\\Predict\\14022-23\\area_morphometry.xlsx"),
-        ('E:\\Predict\\17560-23\\visual\\output', "E:\\Predict\\17560-23\\predict\\output", "E:\\Predict\\17560-23\\area_morphometry.xlsx"),
-        ('E:\\Predict\\33353-17\\visual\\output', "E:\\Predict\\33353-17\\predict\\output", "E:\\Predict\\33353-17\\area_morphometry.xlsx"),
-        ('E:\\Predict\\11783-23\\visual\\output', "E:\\Predict\\11783-23\\predict\\output", "E:\\Predict\\11783-23\\area_morphometry.xlsx"),
-        ('E:\\Predict\\21293-23\\visual\\output', "E:\\Predict\\21293-23\\predict\\output", "E:\\Predict\\21293-23\\area_morphometry.xlsx"),
-        ('E:\\Predict\\33352-17\\visual\\output', "E:\\Predict\\33352-17\\predict\\output", "E:\\Predict\\33352-17\\area_morphometry.xlsx"),
-    ]
-    for image_dir, mask_dir, report_path in paths:
-        mc.compute_morphometry(
-            image_dir=image_dir,
-            mask_dir=mask_dir,
-            report_path=report_path
-        )
+    main()
