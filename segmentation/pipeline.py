@@ -9,8 +9,8 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from segmentation.data_processor import AbstractImageProcessor, WholeSlideImageProcessor, StandardImageProcessor
-from segmentation.visualizer import PredictVisualizer
+from image_iterators import AbstractImageIterator, WholeSlideImageIterator
+from visualizer import PredictVisualizer
 
 
 class WSISegmentationPipeline:

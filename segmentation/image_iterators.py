@@ -9,7 +9,7 @@ from PIL import Image
 from typing import Optional
 
 
-class AbstractImageProcessor(ABC):
+class AbstractImageIterator(ABC):
     def __init__(
             self,
             file_path: str,
@@ -47,7 +47,7 @@ class AbstractImageProcessor(ABC):
         self.close()
 
 
-class StandardImageProcessor(AbstractImageProcessor):
+class StandardImageIterator(AbstractImageIterator):
     """
     Реализация процессора для стандартных форматов изображений,
     которые можно загрузить в память целиком.
@@ -75,7 +75,7 @@ class StandardImageProcessor(AbstractImageProcessor):
             self.image.close()
 
 
-class WholeSlideImageProcessor(AbstractImageProcessor):
+class WholeSlideImageIterator(AbstractImageIterator):
     """
     Реализация процессора для больших 'Whole Slide Images'.
     Использует openslide для эффективной работы с памятью.
