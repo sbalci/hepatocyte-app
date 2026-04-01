@@ -1,31 +1,71 @@
-import argparse
-import os
-from typing import Optional, Union, List
+"""
+WSI Segmentation Pipeline Module
 
-import albumentations as A
+This module provides an end-to-end pipeline for Whole Slide Image (WSI) segmentation.
+It processes large images by dividing them into patches, applies a segmentation model
+to each patch, and saves the results along with visualizations.
+
+The pipeline handles:
+- Patch extraction and processing from whole slide images
+- Batch inference with a segmentation model
+- Mask post-processing and saving
+- Visualization of segmentation results
+
+Dependencies:
+    - torch: Deep learning framework
+    - PIL: Image processing library
+    - numpy: Numerical computing library
+    - tqdm: Progress bar library
+    - image_iterators: Custom module for image iteration
+    - visualizer: Custom module for visualization
+"""
+import os
+from typing import List
+
 import numpy as np
-import streamlit as st
 import torch
 from PIL import Image
 from tqdm import tqdm
 
-from image_iterators import AbstractImageIterator, WholeSlideImageIterator
+from image_iterators import AbstractImageIterator
 from visualizer import PredictVisualizer
 
 
 class WSISegmentationPipeline:
-    """Class for end-to-end WSI segmentation.
+    """Class for end-to-end WSI (Whole Slide Image) segmentation.
+
+    This class orchestrates the complete segmentation pipeline, including patch extraction,
+    model inference, post-processing, and result visualization for whole slide images.
+    It supports batch processing for efficient inference on large images.
 
     Attributes:
-        model (torch.nn.Module) - image segmentation model.
-        patch_size (int) - patch size.
+        model (torch.nn.Module): Image segmentation model (should be in eval mode).
+        data_processor (AbstractImageIterator): Iterator for extracting patches from images.
+        predict_visualizer (PredictVisualizer): Visualizer for segmentation results.
+        batch_size (int): Number of patches to process in a single batch.
+        device (str): Device to run the model on ('cpu' or 'cuda').
     """
-
     def __init__(
             self,
             model: torch.nn.Module,
-            data_processor: AbstractImageProcessor, predict_visualizer: PredictVisualizer,
-            batch_size: int = 4, device: str = 'cpu'):
+            data_processor: AbstractImageIterator,
+            predict_visualizer: PredictVisualizer,
+            batch_size: int = 1, device: str = 'cpu'):
+        """
+        Initialize the WSI segmentation pipeline.
+
+        Args:
+            model (torch.nn.Module): Pre-trained segmentation model. Will be moved to the
+                specified device and set to evaluation mode.
+            data_processor (AbstractImageIterator): Iterator that yields image patches
+                with their coordinates (x, y).
+            predict_visualizer (PredictVisualizer): Visualizer for creating segmentation
+                overlay images.
+            batch_size (int, optional): Number of patches to process simultaneously.
+                Defaults to 1.
+            device (str, optional): Computation device ('cpu' or 'cuda'). If not specified
+                and CUDA is available, defaults to 'cuda'; otherwise 'cpu'. Defaults to 'cpu'.
+        """
         self.model = model
         self.data_processor = data_processor
         self.predict_visualizer = predict_visualizer
@@ -34,43 +74,32 @@ class WSISegmentationPipeline:
         self.model.to(self.device)
         self.model.eval()
 
-    def end_to_end_segment(
-            self,
-            image_path: str,
-            mask_save_path: Optional[str] = None,
-    ) -> Union[np.ndarray, List[np.ndarray]]:
-        """Main method for end-to-end image segmentation.
-
-        Args:
-            image_path:
-            mask_save_path (str) - path to save segmented image mask.
-
-        Returns:
-            mask_full (np.ndarray) - resulting mask.
-        """
-        raise NotImplementedError
-
     def patched_segment(self, patches_save_dir: str = None):
         """
+        Perform patch-wise segmentation on a whole slide image.
+
+        Processes the image by extracting patches, filtering out low-variance patches,
+        performing batch inference, and saving source patches, prediction masks,
+        and visualizations to organized directories.
 
         Args:
-            image_path:
-            image:
-            patches_save_dir:
+            patches_save_dir (str, optional): Root directory where to save patch results.
+                Three subdirectories will be created: 'source_patches', 'predict_patches',
+                and 'visual_patches'. Defaults to None.
 
         Returns:
+            None
 
+        Note:
+            - Patches with standard deviation < 10 are skipped (low-variance patches).
+            - Output structure:
+                patches_save_dir/
+                ├── source_patches/       (original patch images)
+                ├── predict_patches/      (segmentation masks)
+                └── visual_patches/       (overlay visualizations)
         """
-        patches_save_dir = os.path.abspath(patches_save_dir)
-        if not os.path.exists(patches_save_dir):
-            os.mkdir(patches_save_dir)
-            os.mkdir(os.path.join(patches_save_dir, 'predict'))
-            os.mkdir(os.path.join(patches_save_dir, 'predict', 'output'))
-            os.mkdir(os.path.join(patches_save_dir, 'visual'))
-            os.mkdir(os.path.join(patches_save_dir, 'visual', 'output'))
-
-        predict_patches_save_dir = os.path.join(patches_save_dir, 'predict', 'output')
-        visual_patches_save_dir = os.path.join(patches_save_dir, 'visual', 'output')
+        src_patches_save_dir, predict_patches_save_dir, visual_patches_save_dir = \
+            self._create_folders(patches_save_dir)
         batch = []
         coords = []
         for patch, (x, y) in tqdm(self.data_processor.get_patches()):
@@ -81,30 +110,69 @@ class WSISegmentationPipeline:
             if len(batch) == self.batch_size:
                 masks = self._predict_batch(batch)
                 for image, mask, (x_, y_) in zip(batch, masks, coords):
-                    self._save_mask(mask, os.path.join(predict_patches_save_dir, f'predict_{x_}_{y_}.jpg'))
-                    self.predict_visualizer.visualize_segmentation(
+                    self._save_image(patch, os.path.join(src_patches_save_dir, f'src_{x_}_{y_}.png'))
+                    self._save_mask(mask, os.path.join(predict_patches_save_dir, f'predict_{x_}_{y_}.png'))
+                    self.predict_visualizer.visualize_predict(
                         image, mask,
-                        filename=os.path.join(visual_patches_save_dir, f'vis_{x_}_{y_}.jpg'),
+                        filename=os.path.join(visual_patches_save_dir, f'vis_{x_}_{y_}.png'),
                         add_legend=False
                     )
                 batch = []
                 coords = []
 
-    def _predict_batch(self, patch_batch: List[np.ndarray]) -> List[np.ndarray]:
+    def _create_folders(self, patches_save_dir):
         """
-        Выполняет инференс модели на батче патчей.
+        Create directory structure for saving segmentation results.
+
+        Creates a root directory and three subdirectories for organizing
+        source patches, prediction masks, and visualization outputs.
 
         Args:
-            patch_batch (List[np.ndarray]): Список патчей в виде numpy-массивов.
+            patches_save_dir (str): Root directory path where subdirectories will be created.
 
         Returns:
-            List[np.ndarray]: Список предсказанных сегментационных масок.
+            tuple: A tuple containing three directory paths:
+                - src_patches_save_dir (str): Directory for source patch images
+                - predict_patches_save_dir (str): Directory for prediction masks
+                - visual_patches_save_dir (str): Directory for visualization images
+        """
+        patches_save_dir = os.path.abspath(patches_save_dir)
+        if not os.path.exists(patches_save_dir):
+            os.mkdir(patches_save_dir)
+        src_patches_save_dir = os.path.join(patches_save_dir, 'source_patches')
+        if not os.path.exists(src_patches_save_dir):
+            os.mkdir(os.path.join(patches_save_dir, 'source_patches'))
+        predict_patches_save_dir = os.path.join(patches_save_dir, 'predict_patches')
+        if not os.path.exists(predict_patches_save_dir):
+            os.mkdir(os.path.join(patches_save_dir, 'predict_patches'))
+        visual_patches_save_dir = os.path.join(patches_save_dir, 'visual_patches')
+        if not os.path.exists(visual_patches_save_dir):
+            os.mkdir(os.path.join(patches_save_dir, 'visual_patches'))
+        return src_patches_save_dir, predict_patches_save_dir, visual_patches_save_dir
+
+    def _predict_batch(self, patch_batch: List[np.ndarray]) -> List[np.ndarray]:
+        """
+        Perform model inference on a batch of image patches.
+
+        Preprocess patches, performs forward pass through the model,
+        and post-processes the output masks.
+
+        Args:
+            patch_batch (List[np.ndarray]): List of image patches as numpy arrays.
+                Each patch should have shape (H, W, C) with values in range [0, 255].
+
+        Returns:
+            List[np.ndarray]: List of post-processed segmentation masks. Each mask
+                has shape (H, W) with class indices as values.
+
+        Note:
+            - Model is in inference mode (no gradients computed).
+            - Patches are normalized to [0, 1] range before inference.
         """
         patch_tensors = [self._preprocess_patch(p) for p in patch_batch]
         batch_tensor = torch.stack(patch_tensors).to(self.device).squeeze()
         if len(batch_tensor.shape) == 3:
             batch_tensor = batch_tensor.unsqueeze(0)
-        print("Batch tensor shape: ", batch_tensor.shape)
         with torch.no_grad():
             masks_batch = self.model(batch_tensor)
         masks_batch_np = masks_batch.cpu().numpy()
@@ -112,12 +180,47 @@ class WSISegmentationPipeline:
         return processed_masks
 
     def _preprocess_patch(self, patch):
+        """
+        Preprocess an image patch for model inference.
+
+        Performs the following transformations:
+        1. Transposes from HWC to CHW format
+        2. Converts numpy array to PyTorch tensor
+        3. Normalizes pixel values from [0, 255] to [0, 1]
+
+        Args:
+            patch (np.ndarray): Input image patch with shape (H, W, C) and
+                dtype uint8, values in range [0, 255].
+
+        Returns:
+            torch.Tensor: Preprocessed patch tensor with shape (1, C, H, W) and
+                values in range [0, 1] (float32).
+        """
         patch = patch.transpose(2, 0, 1)  # CHW
         patch_tensor = torch.from_numpy(patch).unsqueeze(0).float() / 255.0
         return patch_tensor
 
     def _postprocess_mask(self, mask):
-        # Ожидается, что mask либо (C, H, W) либо (H, W, C)
+        """
+        Post-process raw model output into a segmentation mask.
+
+        Handles multiple mask formats from the model output:
+        - Multi-channel probability maps: selects class with highest probability
+        - Single-channel masks: converts to uint8
+
+        Args:
+            mask (np.ndarray): Raw model output mask. Can have shape:
+                - (C, H, W): Channel-first format with class probabilities
+                - (H, W, C): Channel-last format with class probabilities
+                - (H, W): Single-channel format
+
+        Returns:
+            np.ndarray: Post-processed mask with shape (H, W) and dtype uint8.
+                Values represent class indices.
+
+        Raises:
+            ValueError: If mask has unexpected number of dimensions or shape.
+        """
         if mask.ndim == 3:
             if mask.shape[0] in (1, 3, 4, 5, 6) and mask.shape[0] < mask.shape[-1]:
                 # (C, H, W)
@@ -131,171 +234,34 @@ class WSISegmentationPipeline:
             raise ValueError(f'Unexpected mask shape: {mask.shape}')
         return mask
 
+    def _save_image(self, image, path):
+        """
+        Save an image patch to disk.
+
+        Args:
+            image (np.ndarray): Image array with shape (H, W, C) and values in
+                range [0, 255].
+            path (str): File path where the image will be saved (PNG format).
+
+        Returns:
+            None
+        """
+        image = Image.fromarray(image)
+        image.save(path)
+
     def _save_mask(self, mask, path):
+        """
+        Save a segmentation mask to disk.
+
+        Converts the mask to uint8 grayscale format and saves as PNG.
+
+        Args:
+            mask (np.ndarray): Segmentation mask with shape (H, W) and any numeric dtype.
+            path (str): File path where the mask will be saved (PNG format).
+
+        Returns:
+            None
+        """
         mask_uint8 = mask.astype(np.uint8)
         img = Image.fromarray(mask_uint8, mode='L')
         img.save(path)
-
-
-class WSISegmentationStreamlitPipeline(WSISegmentationPipeline):
-    def end_to_end_segment(
-            self,
-            image_path: str,
-            mask_save_path: Optional[str] = None,
-    ) -> Union[np.ndarray, List[np.ndarray]]:
-        pass
-
-    def patched_segment(self, patches_save_dir: str = None):
-        """
-
-        Args:
-            image_path:
-            image:
-            patches_save_dir:
-
-        Returns:
-
-        """
-        patches_save_dir = os.path.abspath(patches_save_dir)
-        if not os.path.exists(patches_save_dir):
-            os.mkdir(patches_save_dir)
-            os.mkdir(os.path.join(patches_save_dir, 'predict'))
-            os.mkdir(os.path.join(patches_save_dir, 'predict', 'patches'))
-            os.mkdir(os.path.join(patches_save_dir, 'visual'))
-            os.mkdir(os.path.join(patches_save_dir, 'visual', 'patches'))
-
-        predict_patches_save_dir = os.path.join(patches_save_dir, 'predict', 'patches')
-        visual_patches_save_dir = os.path.join(patches_save_dir, 'visual', 'patches')
-        batch = []
-        coords = []
-        i = 0
-        total = self.data_processor.width // self.data_processor.patch_size \
-            * self.data_processor.height // self.data_processor.patch_size
-        print('Total patches number', total)
-        progress_bar_placeholder = st.empty()
-        progress_bar = progress_bar_placeholder.progress(value=0.0, text=f'Segmentation...')
-        for patch, (x, y) in self.data_processor.get_patches():
-            if patch.std() < 10:
-                i = (i + 1) / total
-                progress_bar.progress(value=i, text=f'Segmentation...')
-                continue
-            batch.append(patch)
-            coords.append((x, y))
-            if len(batch) == self.batch_size:
-                masks = self._predict_batch(batch)
-                i = (i + self.batch_size) / total
-                progress_bar.progress(value=i, text=f'Segmentation...')
-                for image, mask, (x_, y_) in zip(batch, masks, coords):
-                    self._save_mask(mask, os.path.join(predict_patches_save_dir, f'predict_{x_}_{y_}.jpg'))
-                    self.predict_visualizer.visualize_segmentation(
-                        image, mask,
-                        filename=os.path.join(visual_patches_save_dir, f'vis_{x_}_{y_}.jpg'),
-                        add_legend=False
-                    )
-                batch = []
-                coords = []
-            print("i-th from patches", i)
-        progress_bar_placeholder.empty()
-
-
-def main():
-    parser = argparse.ArgumentParser(description='WSI Segmentation Pipeline')
-    parser.add_argument('--wsi-path', type=str)
-    parser.add_argument('--save-path', type=str)
-    parser.add_argument('--batch-size', type=int, default=1)
-    args = parser.parse_args()
-    # Init model
-    model_path = r"C:\Users\melik\PycharmProjects\hepatocyte-train\weights\segformer-mit_b5-jit.pth"
-    seg_former = torch.jit.load(model_path, map_location='cpu')
-    seg_former.eval()
-
-    # Init data processor
-    to_gray_transforms = A.Compose([A.ToGray(p=1.0, method="weighted_average")])
-    if args.wsi_path.endswith('tif'):
-        wsi_processor = WholeSlideImageProcessor(
-            file_path=args.wsi_path,
-            patch_size=512,
-            transforms=to_gray_transforms)
-    else:
-        raise NotImplementedError
-        # wsi_processor = StandardImageProcessor(
-        #     file_path=args.wsi_path,
-        #     patch_size=512,
-        #     transforms=to_gray_transforms)
-
-    # Init visualizer
-    class_names = [
-        'background',
-        'Non nuclear cells',
-        'Normal cells',
-        'Steatosis',
-    ]
-    class_colors = {
-        0: (0.0, 0.0, 0.0),  # фон
-        1: (0.8, 0.2, 0.2),  # красный
-        2: (0.3, 0.7, 0.3),  # зелёный
-        3: (1.0, 0.9, 0.3),  # желтый
-    }
-    visualizer = PredictVisualizer(class_colors=class_colors, class_names=class_names)
-    # Run pipeline
-    pipe = WSISegmentationPipeline(
-        model=seg_former,
-        data_processor=wsi_processor,
-        predict_visualizer=visualizer,
-        batch_size=args.batch_size
-    )
-    pipe.patched_segment(
-        patches_save_dir=args.save_path
-    )
-
-
-if __name__ == '__main__':
-    # main()
-    # Init model
-    model_path = r"C:\Users\melik\PycharmProjects\hepatocyte-train\weights\segformer-mit_b5-jit.pth"
-    seg_former = torch.jit.load(model_path, map_location='cpu')
-    seg_former.eval()
-
-    # Init data processor
-    to_gray_transforms = A.Compose([A.ToGray(p=1.0, method="weighted_average")])
-    files = [
-        '29129-23.tif',
-        '5278-23.tif',
-        '37426-23.tif',
-        '33450-23.tif',
-        '6971-23.tif',
-        '9702-23.tif'
-    ]
-    wsi_paths = [os.path.join(os.path.abspath("E:\\Данные"), f) for f in files]
-    save_paths = [os.path.join(os.path.abspath("E:\\Predict"), f[:-4]) for f in files]
-    for wsi_path, save_path in zip(wsi_paths, save_paths):
-        print(f"Processing {wsi_path}")
-        wsi_processor = WholeSlideImageProcessor(
-            file_path=wsi_path,
-            patch_size=512,
-            transforms=to_gray_transforms)
-
-        # Init visualizer
-        class_names = [
-            'background',
-            'Non nuclear cells',
-            'Normal cells',
-            'Steatosis',
-        ]
-        class_colors = {
-            0: (0.0, 0.0, 0.0),  # фон
-            1: (0.8, 0.2, 0.2),  # красный
-            2: (0.3, 0.7, 0.3),  # зелёный
-            3: (1.0, 0.9, 0.3),  # желтый
-        }
-        visualizer = PredictVisualizer(class_colors=class_colors, class_names=class_names)
-        # Run pipeline
-        pipe = WSISegmentationPipeline(
-            model=seg_former,
-            data_processor=wsi_processor,
-            predict_visualizer=visualizer,
-            batch_size=4
-        )
-        pipe.patched_segment(
-            patches_save_dir=save_path
-        )

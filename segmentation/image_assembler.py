@@ -1,4 +1,34 @@
-import argparse
+"""
+Image Assembler Module
+
+This module provides functionality to assemble image patches into large-scale tiled images.
+It is designed to handle very large images by organizing them into fixed-size canvas tiles,
+where individual patches are positioned based on coordinates embedded in their filenames.
+
+The ImageAssembler class reads image patches from a specified folder, extracts their
+global coordinates from filenames matching the pattern "viz_{x}_{y}.{ext}", and assembles
+them onto appropriately sized canvas tiles. This approach is particularly useful for
+processing large images that would be impractical to handle as a single file.
+
+Key Features:
+    - Automatic canvas tile creation and management
+    - Coordinate extraction from filenames using regex pattern matching
+    - Support for multiple image formats (JPEG, PNG, GIF, BMP, TIFF)
+    - Automatic image format conversion to RGB for consistency
+    - Canvas tile persistence and efficient memory management
+    - Customizable tile size and background color
+    - Output saving with black border cropping
+
+Usage Example:
+    assembler = ImageAssembler(
+        patch_folder="/path/to/patches",
+        total_image_width=4096,
+        total_image_height=4096,
+        tile_size=512
+    )
+    canvases = assembler.assemble_images()
+    assembler.save_canvases("/path/to/output", base_filename="result")
+"""
 import os
 import re
 
@@ -47,7 +77,7 @@ class ImageAssembler:
         self.canvases: dict[tuple[int, int], Image.Image] = {}
 
         # Regex to match filenames like "viz_123_456.jpg" and capture x, y, and extension
-        self.filename_pattern = re.compile(r"vis_(\d+)_(\d+)\.(jpg|jpeg|png|gif|bmp|tiff)$", re.IGNORECASE)
+        self.filename_pattern = re.compile(r".*_(\d+)_(\d+)\.(jpg|jpeg|png|gif|bmp|tiff)$", re.IGNORECASE)
 
     def _get_or_create_canvas(self, tile_idx_x: int, tile_idx_y: int) -> Image.Image:
         """
@@ -153,29 +183,3 @@ class ImageAssembler:
         bbox = img.getbbox()
         cropped_img = img.crop(bbox)
         return cropped_img
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Merge output into')
-    parser.add_argument('--patch-dir', type=str)
-    parser.add_argument('--output-dir', type=str)
-    parser.add_argument('--tile-size', default=25_000, type=int)
-    args = parser.parse_args()
-    TOTAL_IMAGE_WIDTH = 250_000
-    TOTAL_IMAGE_HEIGHT = 250_000
-    print("\n--- Running Image Assembly Process ---")
-    try:
-        assembler = ImageAssembler(args.patch_dir, TOTAL_IMAGE_WIDTH, TOTAL_IMAGE_HEIGHT, args.tile_size)
-        assembled_tiles = assembler.assemble_images()
-        assembler.save_canvases(args.output_dir)
-        print(f"\nImage assembly complete! Assembled {len(assembled_tiles)} tiles saved to '{args.output_dir}'")
-    except FileNotFoundError as e:
-        print(f"Operation failed: {e}")
-    except ValueError as e:
-        print(f"Configuration error: {e}")
-    except Exception as e:
-        print(f"An unexpected error occurred during assembly: {e}")
-
-
-if __name__ == "__main__":
-    main()
