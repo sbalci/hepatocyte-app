@@ -27,8 +27,8 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from image_iterators import AbstractImageIterator
-from visualizer import PredictVisualizer
+from image_tools.image_iterators import AbstractImageIterator
+from image_tools.visualizer import PredictVisualizer
 
 
 class WSISegmentationPipeline:
@@ -102,19 +102,20 @@ class WSISegmentationPipeline:
             self._create_folders(patches_save_dir)
         batch = []
         coords = []
-        for patch, (x, y) in tqdm(self.data_processor.get_patches()):
+        for patch, (x_0, y_0) in tqdm(self.data_processor.get_patches()):
             if patch.std() < 10:
+                # skip patches without tissue
                 continue
             batch.append(patch)
-            coords.append((x, y))
+            coords.append((x_0, y_0))
             if len(batch) == self.batch_size:
                 masks = self._predict_batch(batch)
-                for image, mask, (x_, y_) in zip(batch, masks, coords):
-                    self._save_image(patch, os.path.join(src_patches_save_dir, f'src_{x_}_{y_}.png'))
-                    self._save_mask(mask, os.path.join(predict_patches_save_dir, f'predict_{x_}_{y_}.png'))
+                for image, mask, (x, y) in zip(batch, masks, coords):
+                    self._save_image(patch, os.path.join(src_patches_save_dir, f'src_{x}_{y}.png'))
+                    self._save_mask(mask, os.path.join(predict_patches_save_dir, f'predict_{x}_{y}.png'))
                     self.predict_visualizer.visualize_predict(
                         image, mask,
-                        filename=os.path.join(visual_patches_save_dir, f'vis_{x_}_{y_}.png'),
+                        filename=os.path.join(visual_patches_save_dir, f'vis_{x}_{y}.png'),
                         add_legend=False
                     )
                 batch = []
