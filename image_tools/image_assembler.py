@@ -169,11 +169,11 @@ class ImageAssembler:
         print(f"\nSaving {len(self.canvases)} assembled canvas tiles to '{output_directory}'...")
 
         for (tile_idx_x, tile_idx_y), canvas in self.canvases.items():
-            cropped_canvas = self.crop_black_border(canvas)
+            # cropped_canvas = self.crop_black_border(canvas)
             output_filepath = os.path.join(output_directory,
                                            f"{base_filename}_{tile_idx_x}_{tile_idx_y}.{format.lower()}")
             try:
-                cropped_canvas.save(output_filepath, format=format)
+                canvas.save(output_filepath, format=format)
                 print(f"  Saved '{os.path.basename(output_filepath)}'")
             except Exception as e:
                 print(f"  Error saving tile ({tile_idx_x},{tile_idx_y}) to '{output_filepath}': {e}")

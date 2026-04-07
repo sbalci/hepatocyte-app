@@ -69,7 +69,7 @@ class AbstractImageIterator(ABC):
     ):
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
-        self.width, self.height = self._get_dimensions()
+        self.width, self.height = self.get_dimensions()
         self.patch_size = patch_size
         if stride is None:
             stride = patch_size
@@ -77,7 +77,7 @@ class AbstractImageIterator(ABC):
         self.transforms = transforms
 
     @abstractmethod
-    def _get_dimensions(self):
+    def get_dimensions(self):
         """
             Retrieve the dimensions of the image.
 
@@ -161,7 +161,7 @@ class StandardImageIterator(AbstractImageIterator):
         self.image = Image.open(file_path)
         super().__init__(file_path, patch_size, *args, **kwargs)
 
-    def _get_dimensions(self) -> tuple[int, int]:
+    def get_dimensions(self) -> tuple[int, int]:
         """
         Retrieve the dimensions of the loaded image.
 
@@ -188,6 +188,7 @@ class StandardImageIterator(AbstractImageIterator):
                 # Координаты для вырезания патча
                 box = (x, y, x + self.patch_size, y + self.patch_size)
                 patch = self.image.crop(box)
+                # TODO заменить черные пиксели белыми (?) после кропа боковых
                 patch = np.array(patch)[:, :, :3]
                 if self.transforms:
                     patch = self.transforms(image=patch)['image']
@@ -243,7 +244,7 @@ class WholeSlideImageIterator(AbstractImageIterator):
         self.slide = openslide.OpenSlide(file_path)
         super().__init__(file_path, patch_size, stride, transforms)
 
-    def _get_dimensions(self) -> tuple[int, int]:
+    def get_dimensions(self) -> tuple[int, int]:
         """
         Retrieve the dimensions of the slide at the specified magnification level.
 
