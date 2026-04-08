@@ -105,10 +105,6 @@ class End2EndPipeline:
             batch_size=self.batch_size
         )
 
-        # --- Output paths ---
-        self.patches_dir = os.path.join(self.output_root, 'patches')
-        morphometry_dir = os.path.join(self.output_root, 'morphometry')
-
         # 5. Image assembler
         self.assembler = None
 
@@ -125,17 +121,21 @@ class End2EndPipeline:
         Runs the full image processing workflow.
         """
         print(f"Pipeline started. Results will be saved to: {self.output_root}")
+        if not os.path.exists(self.output_root):
+            os.mkdir(self.output_root)
+
+        patches_dir = os.path.join(self.output_root, 'patches')
 
         # Step 1: Patch-based segmentation
         print("Step 1/3: Running segmentation...")
-        self.segmentation_pipe.patched_segment(self.patches_dir)
+        self.segmentation_pipe.patched_segment(patches_dir)
         print("Segmentation completed.")
 
         # Step 2: Reassemble images from patches
         print("Step 2/3: Assembling output images...")
         assembled_dir = os.path.join(self.output_root, 'assembled')
         assembler = ImageAssembler(
-            patch_folder=os.path.join(self.patches_dir, 'visual_patches'),
+            patch_folder=os.path.join(patches_dir, 'visual_patches'),
             total_image_width=self.canvas_width,
             total_image_height=self.canvas_height,
             tile_size=self.tile_size
@@ -147,7 +147,7 @@ class End2EndPipeline:
         )
 
         assembler = ImageAssembler(
-            patch_folder=os.path.join(self.patches_dir, 'predict_patches'),
+            patch_folder=os.path.join(patches_dir, 'predict_patches'),
             total_image_width=self.canvas_width,
             total_image_height=self.canvas_height,
             tile_size=self.tile_size
@@ -160,7 +160,7 @@ class End2EndPipeline:
         )
 
         assembler = ImageAssembler(
-            patch_folder=os.path.join(self.patches_dir, 'source_patches'),
+            patch_folder=os.path.join(patches_dir, 'source_patches'),
             total_image_width=self.canvas_width,
             total_image_height=self.canvas_height,
             tile_size=self.tile_size
