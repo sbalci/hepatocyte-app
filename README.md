@@ -1,65 +1,187 @@
-# Hepatocyte AI
-Этот проект представляет собой приложение для автоматической сегментации и анализа гистологических изображений ткани печени. 
-С помощью нейронной сети приложение классифицирует гепатоциты на три ключевых типа и предоставляет количественную морфометрическую статистику, что значительно ускоряет и объективизирует процесс анализа для врачей-патологоанатомов.
+# WSI Cell Segmentation Pipeline
 
-## Основные возможности
+A deep learning-based pipeline for automated segmentation and morphometric analysis of whole slide images (WSI) and standard microscopy images.
 
-*   **Загрузка изображений:** Пользователь (врач) может загрузить гистологическое изображение ткани печени в приложение.
-*   **Автоматическая сегментация:** Одно нажатие на кнопку запускает нейросетевую модель для обработки изображения.
-*   **Классификация клеток:** Приложение сегментирует изображение, выделяя три типа гепатоцитов:
-    - Нормальные гепатоциты
-    - Безъядерные гепатоциты
-    - Клетки с жировой дистрофией
-*   **Морфометрическая статистика:** После сегментации приложение автоматически вычисляет и отображает:
-    *   Количество клеток каждого типа.
-    *   Процентное соотношение каждого типа клеток от общего числа.
+---
 
-Пример работы
-[demo](assets/hepatocyte-ai-demo.mp4)
+## 📌 Overview
 
-## Стек технологий
+This repository provides an end-to-end pipeline for processing digital microscopic images. Given a path to an image (PNG, TIFF, or SVS format), the pipeline automatically:
 
-*   **Язык программирования:** Python
-*   **Нейросетевой фреймворк:** PyTorch, PyTorch Lightning, PyTorch Segmentation Models
-*   **Обработка изображений:** OpenCV, Pillow
-*   **Графический интерфейс:** Streamlit
+1. **Loads** a pre-trained segmentation model from a .pth file
+2. **Splits** the whole slide image into fixed-size patches
+2. **Segments** each patch using a trained neural network
+3. **Assembles** patches back into large canvases of fixed size (e.g. 5000×5000 px)
+4. **Performs morphometry** — separates touching cells into individual instances using the Watershed algorithm and counts cells per class
+5. **Saves results** as PNG images and an Excel report
 
-## Установка
-TODO
+---
 
-## Использование
-TODO
+## 🖼️ Example Results
 
-## О модели
+**Instance-level morphometry visualization:**
 
-Для задачи сегментации используется нейросетевая архитектура **SegFormer**, предобученная на наборе данных, содержащем 
-аннотированные гистологические изображения. Модель способна с высокой точностью дифференцировать указанные классы клеток.
+> ![Morphometry result placeholder](assets/assembled_src_0_0_vis.png)
 
-Конфигурация обучения:
+**Excel report preview:**
 
-| Параметр       | Значение                                                             |
-|----------------|----------------------------------------------------------------------|
-| Архитектура    | SegFormer                                                            |
-| Энкодер        | Mix Vision Transformer B5                                            |
-| Функция потерь | Tversky(alpha=0.3, beta=0.7)                                         |  
-| Оптимизатор    | AdamW                                                                |
-| Аугментации    | Перевод в Ч/Б, повороты на 90°, отражения по вертикали и горизонтали |
+| Class             | Count |
+|-------------------|-------|
+| balloon_dystrophy | 8     |
+| mesenchymal_cells | 0     |
+| non_nuclear       | 121   |
+| relatively_normal | 53    |
+| steatosis         | 76    |
+---
 
-Макро усредненные метрики на тестовом наборе данных: 
+## 📁 Output Structure
 
-| Метрика          | Значение |
-|------------------|----------|
-| BalancedAccuracy | 0.778972 |
-| F1               | 0.614396 |
-| Precision        | 0.635021 |
-| Recall           | 0.65636  |
-| Sensitivity      | 0.65636  |
-| Specificity      | 0.901439 |
+After running the pipeline, results are saved in the specified `output_root` directory with the following structure:
 
-## Лицензия
+```
+output_root/
+├── patches/
+│   ├── source_patches/          # Original image patches
+│   ├── predict_patches/         # Raw segmentation mask patches
+│   └── visual_patches/          # Overlay visualizations (mask on source)
+├── assembled/
+│   ├── source/                  # Assembled source image canvases
+│   ├── predict/                 # Assembled prediction mask canvases
+│   └── visual/                  # Assembled overlay visualization canvases
+└── morphometry/
+    ├── *_vis.png                # Per-canvas instance segmentation visualizations
+    └── morphometry_report.xlsx  # Cell counts per class
+```
 
-TODO
+---
 
-## Автор
+## ⚙️ Installation
 
-*   Меликбекян Ашот - melikbekyan.ashot@yandex.ru
+**Requirements:** Python 3.10
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/hepatocyte-ai/hepatocyte-app.git
+cd hepatocyte-app
+
+# 2. (Optional) Create and activate a virtual environment
+python -m venv venv
+source venv/bin/activate      # Linux / macOS
+venv\Scripts\activate         # Windows
+
+# 3. Install dependencies
+pip install -r requirements.txt
+```
+
+---
+
+## 🚀 Usage
+
+### Option 1 — Run via `main.py` (recommended)
+
+The easiest way to run the pipeline is to edit `main.py` directly. Open it and modify the `input_paths` and `output_paths` lists to point to your images and desired output directories:
+
+```python
+# Path to model weights
+model_path = os.path.abspath('weights/baseline-1-jit.pth')
+
+# Input images (PNG, TIFF, or SVS)
+input_paths = [
+    "path/to/your/image.svs",
+    "path/to/another/image.png",
+]
+
+# Corresponding output directories
+output_paths = [
+    "path/to/output/image_1/",
+    "path/to/output/image_2/",
+]
+```
+
+Then simply run:
+
+```bash
+python main.py
+```
+
+The pipeline will process all listed images sequentially.
+
+---
+
+### Option 2 — Use `End2EndPipeline` directly in your own script
+
+```python
+from end2end import End2EndPipeline
+from utils import load_model
+
+# Load pre-trained model
+model = load_model("weights/baseline-1-jit.pth")
+
+# Class configuration
+class_names = [
+    'background',
+    'balloon_dystrophy',
+    'mesenchymal_cells',
+    'non_nuclear',
+    'relatively_normal',
+    'steatosis'
+]
+class_colors = {
+    0: (0.0, 0.0, 0.0),  # black   — background
+    1: (0.8, 0.2, 0.2),  # red     — balloon dystrophy
+    2: (0.3, 0.7, 0.3),  # green   — mesenchymal cells
+    3: (1.0, 0.9, 0.3),  # yellow  — non-nuclear
+    4: (0.1, 0.5, 0.8),  # blue    — relatively normal
+    5: (0.4, 0.1, 0.6),  # purple  — steatosis
+}
+
+pipeline = End2EndPipeline(
+    model=model,
+    image_path="path/to/your/image.svs",  # .png, .tif, or .svs
+    output_root="path/to/output/",
+    class_names=class_names,
+    class_colors=class_colors,
+    tile_size=2500,
+)
+
+pipeline.run()
+```
+
+### Supported input formats
+
+| Format           | Description                  |
+|------------------|------------------------------|
+| `.png`           | Standard raster image        |
+| `.tif` / `.tiff` | TIFF microscopy image (WSI)  |
+| `.svs`           | Aperio SVS whole slide image |
+
+---
+
+## 🔬 Pipeline Details
+
+### Step 1 — Patch-based Segmentation
+The source image is split into patches of size `patch_size × patch_size` pixels. Each patch is processed through the neural network in batches. Both raw prediction masks and color-coded overlay visualizations are saved for each patch.
+
+### Step 2 — Image Assembly
+Patches are reassembled into full canvases using the `ImageAssembler` class. Canvases have a configurable size controlled by `tile_size` (e.g. 2500 px). Three sets of canvases are produced: source images, prediction masks, and visualizations.
+
+### Step 3 — Morphometry
+For each assembled canvas, touching or overlapping cell instances are separated using the **Watershed** algorithm. Each detected cell is assigned a unique instance ID and labeled on the visualization. Final cell counts per class are aggregated and exported to `morphometry_report.xlsx`.
+
+---
+
+## 📊 Output Files
+
+| File                                  | Description                                      |
+|---------------------------------------|--------------------------------------------------|
+| `assembled/visual/*.png`              | Color-coded segmentation overlaid on source      |
+| `assembled/predict/*.png`             | Raw class prediction masks                       |
+| `assembled/source/*.png`              | Assembled source image tiles                     |
+| `morphometry/*_vis.png`               | Instance-level visualization with cell numbering |
+| `morphometry/morphometry_report.xlsx` | Cell count per class for the entire WSI          |
+
+---
+
+## 🤝 Contributing
+
+Contributions, issues, and feature requests are welcome. Feel free to open an issue or submit a pull request.
