@@ -66,6 +66,18 @@ The viewer uses OpenSeadragon's **multi-image overlay pattern**: both DZIs are p
 
 The build uses only packages already in `requirements.txt` (no `pyvips`, no `conda` deps). On a 20-core machine a typical biopsy slide builds in ~13 minutes and produces ~5–13 GB of source pyramid + ~5–10 MB visual pyramid per slide. Run it as `venv\Scripts\python.exe viewer\build_viewer.py <output_root>`; pass `--no-serve` for unattended batch builds, `--workers N` to change parallelism, `--source-only` / `--visual-only` to rebuild just one half. **Note:** `requirements.txt` installs CPU-only torch by default — for GPU pipeline runs, install the CUDA wheel separately (`pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cu126`). The viewer build itself doesn't need CUDA.
 
+## QuPath menu (Phase 9 / Step 9.M) — **verified working in production**
+
+`qupath/hepatocyte_menu.groovy` is the **recommended entry point** for the QuPath workflow. Install once per QuPath session via `Automate → Script editor → File → Open → Run`. It registers `Extensions → Hepatocyte` with five items: `1️⃣ Import slides from folder...`, `2️⃣ Run inference on selected annotations`, `Settings...`, `Reset settings`, `About / Help`. End-to-end tested: install → import slides → draw wand annotation → run inference → polygons appear with per-class measurements + Excel report.
+
+- **Settings persist** in `<qupath_project>/config/hepatocyte_config.json` via `GsonTools` (Spider-pattern). Survives QuPath restarts; only the menu wiring needs to be reinstalled.
+- **The menu duplicates the inference logic** from `hepatocyte_segment.groovy` (~150 lines) rather than importing it, because Groovy script-evaluation in QuPath's editor is fragile. **If you fix a bug in one, mirror it in the other.** The two share `qupath/hepatocyte_qupath_inference.py` (the Python side) so most fixes are Python-only and apply to both.
+- The "Import slides" item folds together the `add_images_to_project.groovy` + `set_all_images_as_HE.groovy` standalone scripts into one menu action.
+- **Excel report**: every successful inference run writes a multi-sheet `.xlsx` to `<project>/reports/<slide>/<timestamp>_<runId>.xlsx`. Sheets: `Summary` (matches `morphometry_report.xlsx` format exactly for downstream-tool compatibility), `Per ROI` (wide format with class counts + ratios), `Metadata` (parameters, paths, timestamp). Persistent across runs (NOT deleted by `KEEP_TEMP_FILES = false`).
+- The menu is **per-session** because QuPath doesn't auto-load Groovy scripts at startup. Same limitation as kaiko-qupath, spider-qupath, GrandQC-QuPath. Making it permanent requires packaging as a `.jar` extension — separate task, not in scope.
+
+**Reference patterns surveyed when building the menu** (read these before modifying the menu): `D:\DigitalPathologyDrafts\spider-qupath\scripts\spider_plugin_menu.groovy` (config persistence + JavaFX dialogs), `D:\DigitalPathologyDrafts\kaiko-qupath\scripts\clinical_midnight_menu.groovy` (numbered step items, audit logging), `D:\DigitalPathologyDrafts\GrandQC-QuPath\scripts\GrandQC_Menu.groovy` (settings dialog with `GridPane` + `ChoiceBox`).
+
 ## QuPath integration (Phase 9 in the guide)
 
 `qupath/hepatocyte_qupath_inference.py` + `qupath/hepatocyte_segment.groovy` give pathologists a way to run the segmentation model on user-selected ROIs from inside QuPath, with predictions appearing back as classified annotations.

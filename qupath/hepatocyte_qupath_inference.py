@@ -52,6 +52,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import cv2
 import openslide
@@ -462,6 +463,89 @@ def mask_to_features(
 
 
 # ---------------------------------------------------------------------------
+# Excel report
+# ---------------------------------------------------------------------------
+
+def write_excel_report(
+    output_path: Path,
+    *,
+    slide_path: str,
+    model_path: str,
+    counts_per_roi: dict[str, dict[str, int]],
+    metadata: dict[str, object],
+) -> None:
+    """Write a multi-sheet Excel report similar to morphometry/morphometry_report.xlsx
+    so downstream tooling can consume QuPath inference output the same way it
+    consumes batch-pipeline output.
+
+    Sheets:
+      - "Summary"   : class | counts (matches morphometry_report.xlsx exactly)
+      - "Per ROI"   : one row per ROI with all class counts, total, hepatocyte
+                      total (normal+steatosis+balloon), and the steatosis /
+                      balloon ratios used by the cohort viewer sidebar
+      - "Metadata"  : key | value (slide path, model, parameters, timestamp)
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Sheet 1: Summary — totals across all ROIs.
+    totals: dict[str, int] = {c["name"]: 0 for c in CLASSES if c["index"] != 0}
+    for roi_counts in counts_per_roi.values():
+        for cls_name, n in roi_counts.items():
+            if cls_name in totals:
+                totals[cls_name] += int(n)
+    summary_df = pd.DataFrame(
+        list(totals.items()),
+        columns=["class", "counts"],
+    )
+
+    # Sheet 2: Per ROI — wide format.
+    class_cols = [c["name"] for c in CLASSES if c["index"] != 0]
+    per_roi_rows = []
+    for roi_id, counts in counts_per_roi.items():
+        row: dict[str, object] = {"roi_id": roi_id}
+        for cls in class_cols:
+            row[cls] = int(counts.get(cls, 0))
+        total = sum(row[c] for c in class_cols)
+        hepato_total = (
+            row["relatively_normal"]
+            + row["steatosis"]
+            + row["balloon_dystrophy"]
+        )
+        row["total"] = total
+        row["hepatocyte_total"] = hepato_total
+        row["steatosis_pct"] = (
+            round(row["steatosis"] / hepato_total * 100, 2)
+            if hepato_total else None
+        )
+        row["balloon_pct"] = (
+            round(row["balloon_dystrophy"] / hepato_total * 100, 2)
+            if hepato_total else None
+        )
+        per_roi_rows.append(row)
+    per_roi_df = pd.DataFrame(
+        per_roi_rows,
+        columns=["roi_id"] + class_cols + [
+            "total", "hepatocyte_total", "steatosis_pct", "balloon_pct",
+        ],
+    )
+
+    # Sheet 3: Metadata — flat key/value table.
+    meta_rows = [
+        ("slide_path", slide_path),
+        ("model_path", model_path),
+        ("generated_at", time.strftime("%Y-%m-%dT%H:%M:%S")),
+    ]
+    for k, v in metadata.items():
+        meta_rows.append((str(k), str(v)))
+    meta_df = pd.DataFrame(meta_rows, columns=["key", "value"])
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        summary_df.to_excel(writer, sheet_name="Summary", index=False)
+        per_roi_df.to_excel(writer, sheet_name="Per ROI", index=False)
+        meta_df.to_excel(writer, sheet_name="Metadata", index=False)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -501,6 +585,9 @@ def main() -> int:
     tissue_std = float(request.get("tissue_std", DEFAULT_TISSUE_STD))
     min_roi_size = int(request.get("min_roi_size", patch_size))
     device_spec = request.get("device", "auto")
+    # Optional Excel report path. When set, write the summary report to this
+    # location after inference completes (regardless of GeoJSON success).
+    output_xlsx_path = request.get("output_xlsx_path")
 
     if not Path(slide_path).exists():
         print(f"ERROR: slide not found: {slide_path}", file=sys.stderr)
@@ -621,6 +708,34 @@ def main() -> int:
     output_path.write_text(json.dumps(geojson, indent=2), encoding="utf-8")
     total_features = len(all_features)
     print(f"\nwrote {total_features} feature(s) to {output_path}", flush=True)
+
+    # Write the Excel analysis report if the request asked for one. Done after
+    # the GeoJSON write so the user gets the data even if the QuPath import
+    # later fails for some reason.
+    if output_xlsx_path:
+        try:
+            xlsx_target = Path(output_xlsx_path)
+            write_excel_report(
+                xlsx_target,
+                slide_path=slide_path,
+                model_path=model_path,
+                counts_per_roi=all_counts,
+                metadata={
+                    "patch_size": patch_size,
+                    "stride": stride,
+                    "min_area": min_area,
+                    "min_roi_size": min_roi_size,
+                    "tissue_std": tissue_std,
+                    "device": str(device),
+                    "total_polygons": total_features,
+                    "rois_processed": len(all_counts),
+                    "rois_skipped_too_small": skipped_too_small,
+                },
+            )
+            print(f"wrote Excel report to {xlsx_target}", flush=True)
+        except Exception as exc:
+            print(f"WARNING: failed to write Excel report ({exc})", flush=True)
+
     print(f"total elapsed: {time.time() - t0:.1f}s", flush=True)
     return 0
 

@@ -41,7 +41,8 @@
       "Bash(venv/Scripts/python.exe -u qupath/hepatocyte_qupath_inference.py qupath/test_request.json qupath/test_result.geojson)",
       "Bash(mv \"K:/liver-tru-cut-medical-data/pipeline-output\" \"K:/liver-tru-cut-medical/data/hepatocyte-app-pipeline-output\")",
       "Read(//k/liver-tru-cut-medical/data/**)",
-      "Bash(awk 'NR>=1495' K:/hepatocyte-app/HEPATOCYTE_APP_GUIDE.qmd)"
+      "Bash(awk 'NR>=1495' K:/hepatocyte-app/HEPATOCYTE_APP_GUIDE.qmd)",
+      "Bash(grep -v \"^[. ]*$\")"
     ]
   }
 }

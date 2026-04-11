@@ -213,6 +213,32 @@ def runId = UUID.randomUUID().toString().take(8)
 def requestFile = new File(tempDir, "hepatocyte_request_${runId}.json")
 def outputFile  = new File(tempDir, "hepatocyte_result_${runId}.geojson")
 
+// Persistent Excel analysis report — same format as the batch pipeline's
+// morphometry_report.xlsx but with extra Per ROI and Metadata sheets. Lives
+// inside the QuPath project at reports/<slide_name>/<timestamp>_<runId>.xlsx
+// so the user can find it after the run.
+def reportFile = null
+def reportRel = null
+if (projectPath != null) {
+    def projectDir = new File(projectPath.toString()).parentFile
+    def slideStem = imageData.getServer().getMetadata().getName()
+    if (slideStem != null) {
+        def dot = slideStem.lastIndexOf('.')
+        if (dot > 0) slideStem = slideStem.substring(0, dot)
+    } else {
+        slideStem = "unknown_slide"
+    }
+    // Sanitize slide name for filesystem use.
+    slideStem = slideStem.replaceAll("[\\\\/:*?\"<>|]", "_")
+    def stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date())
+    def reportsDir = new File(new File(projectDir, "reports"), slideStem)
+    reportsDir.mkdirs()
+    reportFile = new File(reportsDir, "${stamp}_${runId}.xlsx")
+    reportRel = "reports/${slideStem}/${stamp}_${runId}.xlsx"
+    request.output_xlsx_path = reportFile.absolutePath
+    println "Excel report will be written to: ${reportRel}"
+}
+
 // Use QuPath's bundled Gson rather than groovy.json.* — the latter isn't on
 // the QuPath script editor's classpath.
 def gson = GsonTools.getInstance(true)  // pretty-printing
@@ -306,6 +332,9 @@ if (!KEEP_TEMP_FILES) {
 
 println "\nDONE. ${importedObjects.size()} polygon(s) added to the hierarchy."
 println "Per-class counts are now visible in the Annotations table for each parent ROI."
+if (reportFile != null && reportFile.exists()) {
+    println "Excel report: ${reportFile.absolutePath}"
+}
 
 
 // =========================================================================
