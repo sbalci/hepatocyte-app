@@ -1,0 +1,2220 @@
+---
+title: "Liver Tru-Cut Biopsy Segmentation & Morphometry"
+subtitle: "A Step-by-Step Guide for Pathologists and Researchers"
+author: "Hepatocyte App Project"
+date: last-modified
+date-format: "YYYY-MM-DD"
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-location: left
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    code-copy: true
+    theme: cosmo
+    highlight-style: github
+    embed-resources: true
+    smooth-scroll: true
+    link-external-newwindow: true
+---
+
+# Project Overview
+
+## Objective
+
+This project provides an end-to-end computational pipeline for **automated segmentation and morphometric analysis** of liver tru-cut biopsies from whole slide images (WSIs). Given an input slide, the pipeline identifies each hepatocyte, classifies it into one of five tissue categories (balloon dystrophy, mesenchymal cells, non-nuclear, relatively normal, steatosis), separates touching cells into individual instances, and produces an Excel report of cell counts per class.
+
+The intent is reproducible, semi-automated quantification of features that are otherwise estimated visually — a support tool for pathologists, not a replacement.
+
+Pipeline at a glance:
+
+```
+WSI slide → patches → segmentation model → assembled canvases → Watershed instance separation → per-class cell counts
+```
+
+## Clinical context
+
+Liver tru-cut (core needle) biopsies are the primary tissue-based tool for grading and staging diffuse liver disease — particularly metabolic dysfunction-associated steatohepatitis (MASH/NASH), fibrosis, and related entities. Several of the features below are routinely reported in clinical sign-outs:
+
+| Class | What it looks like | Why it matters clinically |
+|---|---|---|
+| **Steatosis** | Large, round clear vacuoles of fat pushing the nucleus to the side (macrovesicular), or small scattered droplets (microvesicular) | Hallmark of metabolic liver disease; graded semi-quantitatively (0-3) |
+| **Balloon dystrophy** (hepatocyte ballooning) | Swollen, rarefied hepatocytes with wispy cytoplasm | Key diagnostic criterion for steatohepatitis (NAS/SAF scoring) |
+| **Relatively normal** | Ordinary hepatocyte morphology | Baseline for quantifying injury |
+| **Mesenchymal cells** | Non-hepatocyte stromal cells (fibroblasts, endothelial, etc.) | Relevant to fibrosis and inflammation assessment |
+| **Non-nuclear** | Regions without a hepatocyte nucleus (sinusoids, lumina, tears, background) | Excluded from counts |
+
+Automating the enumeration removes a major source of **interobserver variability**: different pathologists applying the same scoring system can disagree substantially on hepatocyte ballooning or steatosis grade. A reproducible quantitative baseline helps flag discordant cases, support research cohorts, and track change over time.
+
+::: {.callout-note}
+## What this tool is, and is not
+This pipeline is a **research/decision-support tool**. It does not replace histopathological diagnosis, and it is not cleared for primary clinical use. All outputs must be reviewed by a qualified pathologist.
+:::
+
+## Repository structure
+
+```
+K:\hepatocyte-app\                     # This repo
+├── main.py                            # Entry point — edit paths and run
+├── end2end.py                         # End2EndPipeline orchestrator (segmentation → assembly → morphometry)
+├── utils.py                           # Model loader (TorchScript)
+├── filemaker_io.py                    # Reader for the FileMaker case metadata DB
+├── segmentation/                      # WSISegmentationPipeline (patch inference)
+├── image_tools/                       # Iterators (PNG / SVS / TIFF) + assembler + visualizer
+├── morphometry/                       # Cell counter, Watershed separator, instance visualizer, reporter
+├── weights/
+│   └── baseline-1-jit.pth             # TorchScript model checkpoint (~180 MB, gitignored)
+├── requirements.txt                   # Python dependencies
+├── README.md                          # Short public README
+├── CLAUDE.md                          # Context file for Claude Code sessions
+└── HEPATOCYTE_APP_GUIDE.qmd           # This document
+```
+
+## Directory conventions on the K: drive
+
+The pipeline operates on data stored **outside** the repo on the `K:\` drive. These paths are user/workstation-specific. Do not commit data.
+
+| Path | Contents |
+|---|---|
+| `K:\liver-tru-cut-medical\rawData\` | Downloaded anonymised slide archives (ZIP files containing `.svs`). Landing zone only. |
+| `K:\liver-tru-cut-medical\extractedData\` | Unzipped slides. Each archive expands into its own subfolder: `K:\liver-tru-cut-medical\extractedData\<case>\*.svs`. **The pipeline reads from here.** |
+| `K:\liver-tru-cut-medical\data\` | Case metadata, labels, derived tables, and pipeline outputs. |
+| `K:\liver-tru-cut-medical\data\liver_tru_cut_medical.fmp12` | FileMaker Pro 12+ database — source of truth for case metadata. Read via `filemaker_io.py`. |
+
+::: {.callout-important}
+## Keep inputs and outputs separated
+Do not place pipeline output folders under the `raw` or `extracted` trees. Use a sibling directory like `K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\<case>\` so raw data is never mixed with machine-generated artifacts.
+:::
+
+
+# Key Concepts for Beginners {#sec-concepts}
+
+If you are new to this project, read the section that matches your background and skim the other. Experienced users can jump to @sec-setup.
+
+## For pathologists new to programming
+
+### Terminal
+
+A **terminal** (also called command prompt, shell, or console) is a text-based interface for running programs. On Windows you can use:
+
+- **PowerShell**: Press `Win + X`, select "Windows PowerShell"
+- **Command Prompt**: Press `Win + R`, type `cmd`, press Enter
+
+Every command in this guide is typed into a terminal and executed by pressing Enter.
+
+### Python, virtual environments, and `pip`
+
+**Python** is the programming language this project is written in. A **virtual environment** (`venv`) is a private folder that holds one specific set of Python packages — this prevents version conflicts with other Python projects on the same computer. **`pip`** is the tool that installs Python packages into a virtual environment.
+
+The pattern is always the same:
+
+1. Create a venv once: `python -m venv venv`
+2. Activate it (every new terminal session): `venv\Scripts\activate` on Windows
+3. Install packages into it: `pip install -r requirements.txt`
+
+### Git and repositories
+
+The project lives in a **Git repository** — a folder that tracks every change to every file. Think of it as track-changes for code. You don't need to commit anything to run the pipeline; only when you want to save changes you made.
+
+### PyTorch and TorchScript
+
+**PyTorch** is the deep learning library the model was trained with. **TorchScript** is a way of saving a trained model as a single `.pth` file that can be loaded and run without any of the original training code. Our model weights file `baseline-1-jit.pth` is a TorchScript checkpoint — you can load it and run inference without re-creating the model architecture in Python.
+
+### Whole slide images (WSI) and patches
+
+A WSI is a digital scan of a glass slide at microscope resolution. A single liver biopsy slide can be 100,000 × 100,000 pixels — far too large to feed into a neural network in one go. So we cut it into **patches** (this pipeline uses 512 × 512 px), run the model on each patch, then stitch the predictions back together.
+
+## For computer scientists new to pathology
+
+### Liver tru-cut biopsy
+
+A tru-cut (core needle) biopsy is a thin cylinder of liver tissue (roughly 1-2 cm long, < 2 mm wide) obtained with a spring-loaded needle. It is fixed, paraffin-embedded, microtomed into 3-5 µm sections, mounted on glass, and stained — most commonly with **hematoxylin and eosin (H&E)**, which colors nuclei blue-purple and cytoplasm/collagen pink. The resulting slide is scanned to produce the `.svs` file this pipeline consumes.
+
+### SVS / whole slide image format
+
+`.svs` is Aperio's pyramidal TIFF variant. One file stores the same image at multiple magnifications (`level_0` is the highest resolution). The `openslide` library reads arbitrary regions at any level without loading the whole file into memory — that is why this pipeline can process gigapixel images on a laptop.
+
+### Hepatocyte classes in this project
+
+The model was trained with six classes (index → meaning):
+
+| Idx | Name | Biological meaning |
+|---:|---|---|
+| 0 | `background` | Glass, tears, empty space — excluded from morphometry |
+| 1 | `balloon_dystrophy` | Ballooned hepatocytes (steatohepatitis marker) |
+| 2 | `mesenchymal_cells` | Stromal / non-hepatocyte cells |
+| 3 | `non_nuclear` | Regions with no nucleus (vessels, sinusoids) |
+| 4 | `relatively_normal` | Ordinary hepatocytes |
+| 5 | `steatosis` | Fat-laden hepatocytes (macro- or microvesicular) |
+
+Class 0 is filtered out before morphometry (`end2end.py:112-114`), so the Excel report has five rows.
+
+### Semantic segmentation vs instance separation
+
+The model performs **semantic segmentation**: each pixel is assigned a class, but touching cells of the same class are not distinguished. To get per-cell counts we run a **Watershed** algorithm on the segmentation mask. Watershed treats the mask as a topographic surface and "floods" it from local minima, producing one labeled region per cell — even when two ballooned hepatocytes touch. Implementation lives in `morphometry/separator.py` and is orchestrated by `morphometry/counter.py::CellCounter`.
+
+### FileMaker Pro
+
+**FileMaker Pro** (Claris) is a desktop database platform popular in medical/biology labs. It stores data in `.fmp12` files that contain both schema and records. The clinical team uses it to track cases, diagnoses, and metadata. From Python it is accessible via (a) CSV/XLSX export from the FileMaker UI, or (b) ODBC — both documented in @sec-filemaker.
+
+
+# Phase 1: Prerequisites and Setup {#sec-setup}
+
+## Step 1.1: Install Python
+
+Download **Python 3.10** from [python.org](https://www.python.org/downloads/). During installation check **"Add Python to PATH"**. Verify:
+
+```{.bash}
+python --version
+# Expected: Python 3.10.x
+```
+
+::: {.callout-warning}
+## Python version matters
+This project pins `numpy~=2.2.6`, which requires Python 3.10+. Very new Python releases (3.13+) may not yet have wheels for some dependencies — 3.10 or 3.11 is the safest choice.
+:::
+
+## Step 1.2: Clone (or open) the repository
+
+If the repo is already on disk at `K:\hepatocyte-app`, open a terminal there:
+
+```{.bash}
+cd K:\hepatocyte-app
+```
+
+Otherwise clone it:
+
+```{.bash}
+git clone https://github.com/hepatocyte-ai/hepatocyte-app.git K:\hepatocyte-app
+cd K:\hepatocyte-app
+```
+
+## Step 1.3: Create and activate a virtual environment
+
+```{.bash}
+python -m venv venv
+venv\Scripts\activate
+```
+
+After activation the prompt should show `(venv)` at the start. Every new terminal session needs `venv\Scripts\activate` again.
+
+## Step 1.4: Install dependencies
+
+```{.bash}
+pip install -r requirements.txt
+```
+
+This installs PyTorch, OpenSlide, albumentations, pandas, scikit-image, and the rest (see `requirements.txt`).
+
+::: {.callout-note}
+## Two historical issues with `requirements.txt`
+
+When setting up this project from scratch we fixed two problems you will not encounter again, but which are worth knowing:
+
+1. **`patchify` conflict.** The original file pinned `patchify==0.2.3`, which depends on `numpy<2`, contradicting `numpy~=2.2.6`. `patchify` was never actually imported anywhere in the code, so it was removed from `requirements.txt`. If you see `ResolutionImpossible` mentioning `patchify`, you are on an old version of the file — pull the latest.
+2. **UTF-16 encoding.** `requirements.txt` was originally saved as UTF-16 LE with a BOM, which pip tolerates inconsistently. It has been re-saved as plain UTF-8. If you ever edit it, make sure your editor preserves UTF-8.
+:::
+
+### Verify install
+
+```{.bash}
+python -c "import torch, openslide, albumentations, skimage, pandas; print('ok', torch.__version__)"
+```
+
+Expected output ends with `ok 2.7.0` (or the currently pinned torch version).
+
+## Step 1.5: Place the model weights
+
+The TorchScript checkpoint `baseline-1-jit.pth` (~180 MB) is distributed out-of-band — it is **not** in Git. Obtain it from the project maintainer and place it at:
+
+```
+K:\hepatocyte-app\weights\baseline-1-jit.pth
+```
+
+`main.py` already expects this path (`main.py:37`). The `weights/` folder and all `*.pth` files are gitignored, so you cannot accidentally commit the checkpoint.
+
+::: {.callout-tip}
+## GPU vs CPU
+The pipeline defaults to **CPU inference** (`utils.py::load_model` uses `map_location='cpu'` and `WSISegmentationPipeline.__init__` defaults to `device='cpu'`). On a 256 × 256 patch grid a typical biopsy slide finishes in minutes even on CPU. If you have CUDA available and want GPU inference, change `device='cuda'` in the pipeline constructor — the model is TorchScript so no extra setup is needed.
+:::
+
+
+# Phase 2: Data organization
+
+## Step 2.1: Receive raw archives
+
+Anonymised slides are delivered as ZIP archives. Drop them into the raw landing zone:
+
+```
+K:\liver-tru-cut-medical\rawData\*.zip
+```
+
+Nothing reads from here directly — it is purely a staging area.
+
+## Step 2.2: Extract archives
+
+Unzip each archive into its own subfolder under `K:\liver-tru-cut-medical\extractedData\`. One archive → one subfolder → one or more `.svs` files inside.
+
+Example target layout:
+
+```
+K:\liver-tru-cut-medical\extractedData\
+├── case_0001\
+│   └── slide_001.svs
+├── case_0002\
+│   ├── slide_001.svs
+│   └── slide_002.svs
+└── case_0003\
+    └── slide_001.svs
+```
+
+::: {.callout-tip}
+## Batch extraction
+If you have many archives, a one-liner in PowerShell will do it:
+
+```{.powershell}
+Get-ChildItem K:\liver-tru-cut-medical\rawData\*.zip | ForEach-Object {
+    $dest = Join-Path K:\liver-tru-cut-medical\extractedData $_.BaseName
+    Expand-Archive -Path $_.FullName -DestinationPath $dest -Force
+}
+```
+:::
+
+## Step 2.3: Verify the extracted tree
+
+Quick sanity check in PowerShell:
+
+```{.powershell}
+Get-ChildItem K:\liver-tru-cut-medical\extractedData -Recurse -Filter *.svs | Measure-Object
+```
+
+The count should match your expected number of slides.
+
+
+# Phase 3: Running the segmentation pipeline
+
+## Step 3.1: Drop slides into the extracted tree (no code edits)
+
+`main.py` automatically discovers every SVS file under `K:\liver-tru-cut-medical\extractedData\<case>\` and pairs each with an output directory at `K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\<case>\<slide_basename>\`. **No editing of `main.py` is required to add a new slide** — just extract the new zip into the right folder under `extracted` and re-run.
+
+The script is **idempotent**: a slide is treated as already-processed if its output directory contains `morphometry/morphometry_report.xlsx`. Running `python main.py` after all slides are processed is a no-op.
+
+## Step 3.2: Run the pipeline
+
+```{.bash}
+venv\Scripts\activate
+
+# Process every unprocessed slide under K:\liver-tru-cut-medical\extractedData\
+python main.py
+
+# Just list what would be processed without running anything
+python main.py --list
+
+# Process only one case folder
+python main.py --case ANON902ITK1MA
+
+# Process one explicit slide (ignores the auto-discovery)
+python main.py --slide K:\liver-tru-cut-medical\extractedData\ANON902ITK1MA\ANON902ITK1MA_1_1.svs
+
+# Re-run a slide whose output already exists (overwrite)
+python main.py --force
+```
+
+Errors on individual slides are printed but **do not abort the batch** — the script logs the failure and moves to the next slide. Re-run after fixing the cause; only the failed slides will be retried.
+
+::: {.callout-tip}
+## Adding a new slide is now a 3-line workflow
+1. Drop `K:\liver-tru-cut-medical\rawData\<CASE>.zip` into the raw folder.
+2. `python -c "import zipfile; zipfile.ZipFile(r'K:\liver-tru-cut-medical\rawData\<CASE>.zip').extractall(r'K:\liver-tru-cut-medical\extractedData\<CASE>')"`
+3. `venv\Scripts\python.exe main.py`
+
+Step 2 can also be a PowerShell `Expand-Archive` if you prefer. After step 3 finishes, the new slide is ready for the viewer build (Phase 7).
+:::
+
+Progress is printed to the console:
+
+```
+Pipeline started. Results will be saved to: K:\...
+Step 1/3: Running segmentation...
+[tqdm progress bar over patches]
+Segmentation completed.
+Step 2/3: Assembling output images...
+Assembled images saved to: K:\...\assembled
+Step 3/3: Computing morphometry
+Morphometry report saved to: K:\...\morphometry\morphometry_report.xlsx
+
+Processing completed successfully.
+```
+
+## Step 3.3: Understand the output tree
+
+For each slide, the pipeline writes:
+
+```
+<output_root>/
+├── patches/
+│   ├── source_patches/           # Original 512x512 patches (grayscale-preprocessed)
+│   ├── predict_patches/          # Raw class-index masks (uint8, 0-5)
+│   └── visual_patches/           # RGB overlays (source + color-coded prediction)
+├── assembled/
+│   ├── source/                   # Source patches stitched into 2500x2500 canvases
+│   ├── predict/                  # Prediction masks stitched into 2500x2500 canvases
+│   └── visual/                   # Overlay visualizations stitched
+└── morphometry/
+    ├── assembled_src_*_vis.png   # Per-canvas instance visualizations (numbered cells)
+    └── morphometry_report.xlsx   # Cell counts per class
+```
+
+## Step 3.4: Read the morphometry report
+
+`morphometry_report.xlsx` has one row per non-background class. Example:
+
+| Class | Counts |
+|---|---:|
+| balloon_dystrophy | 8 |
+| mesenchymal_cells | 0 |
+| non_nuclear | 121 |
+| relatively_normal | 53 |
+| steatosis | 76 |
+
+These counts are summed across **all** assembled canvases for the slide — they represent the whole tissue, not one field of view.
+
+::: {.callout-note}
+## Visual QC is recommended
+Before trusting the counts, open 2-3 `morphometry/*_vis.png` files. Each cell is outlined and numbered. Gross under-segmentation (multiple cells lumped into one) or over-segmentation (single cells split) indicates the Watershed parameters (`morphometry/config.py::CellCounterConfig`) may need tuning for your slides.
+:::
+
+
+# Phase 4: How the pipeline actually works {#sec-internals}
+
+You can skip this section if you only need to run the pipeline. Read it if you want to understand the code, tune parameters, or extend it.
+
+## Stage A — Patch segmentation
+
+Driven by `segmentation/pipeline.py::WSISegmentationPipeline.patched_segment()`. Key behaviors:
+
+- An `AbstractImageIterator` (from `image_tools/image_iterators.py`) yields non-overlapping 512 × 512 patches with their top-left `(x, y)` coordinates in full-resolution pixel space. `StandardImageIterator` handles `.png`; `WholeSlideImageIterator` streams `.svs` / `.tif` via OpenSlide.
+- **Low-variance patches are skipped**: any patch with `patch.std() < 10` is treated as non-tissue and never sent through the model. This is the project's tissue-detection shortcut — removing it will process empty glass.
+- Patches are batched (default `batch_size=1`), converted to CHW float tensors in `[0, 1]`, and passed through the TorchScript model. The raw output is argmaxed to class indices.
+- Three PNGs are written per patch, each named `{prefix}_{x}_{y}.png`:
+  - `source_patches/src_{x}_{y}.png`
+  - `predict_patches/predict_{x}_{y}.png` (uint8 grayscale, values 0-5)
+  - `visual_patches/vis_{x}_{y}.png` (color overlay)
+
+::: {.callout-important}
+## Filename contract
+The `{x}_{y}` coordinate encoding is an **implicit contract** between `WSISegmentationPipeline` and `ImageAssembler`. The assembler parses the filename to know where to place each patch on the canvas. If you change the naming in one place, change it in both.
+:::
+
+## Stage B — Canvas assembly
+
+`image_tools/image_assembler.py::ImageAssembler` is instantiated three times — once for `source`, once for `predict`, once for `visual` — and produces fixed-size canvases (default `tile_size=2500`). The pipeline deliberately emits **multiple canvases** per WSI rather than one giant image, so downstream morphometry handles manageable array sizes.
+
+## Stage C — Morphometry
+
+For each assembled `(source, predict)` canvas pair:
+
+1. Load source as RGB, load predict as grayscale.
+2. `morphometry/counter.py::CellCounter.count()` runs Watershed on the predict mask, assigning a unique integer ID to every connected component.
+3. `morphometry/visualizer.py::InstanceVisualizer.draw()` overlays the numbered instances on the source for visual QC.
+4. Per-class counts are accumulated across canvases and written to `morphometry_report.xlsx`.
+
+Background (class 0) is excluded via `{i: name for i, name in enumerate(class_names) if name != 'background'}` (`end2end.py:112-114`).
+
+
+# Phase 5: Reading the FileMaker database {#sec-filemaker}
+
+Case metadata, clinical labels, and any hand-curated annotations live in:
+
+```
+K:\liver-tru-cut-medical\data\liver_tru_cut_medical.fmp12
+```
+
+The repo provides `filemaker_io.py` at the project root as the single entry point for loading this database into pandas. It supports two access paths. **Start with Path A** unless you specifically need live queries — it requires zero infrastructure.
+
+## Path A: Export from FileMaker, read from Python
+
+### Step 5A.1: Export the table
+
+Inside FileMaker Pro:
+
+1. Open `liver_tru_cut_medical.fmp12`.
+2. Navigate to the layout / table you want to export (e.g., the master case table).
+3. **File → Export Records…**
+4. Save as `cases.xlsx` (or `.csv`) under `K:\liver-tru-cut-medical\data\`.
+5. In the export dialog, select the fields to include.
+
+### Step 5A.2: Load it in Python
+
+```{.python}
+from filemaker_io import read_export
+
+df = read_export(r"K:\liver-tru-cut-medical\data\cases.xlsx")
+print(df.head())
+print(df.shape)
+print(df.columns.tolist())
+```
+
+`read_export` autodetects `.csv`, `.tsv`, `.xlsx`, and `.xls`. For multi-sheet Excel files pass `sheet_name=`.
+
+::: {.callout-tip}
+## Treat exports as immutable snapshots
+Name exports with a date (`cases_2026-04-10.xlsx`) so you can reproduce an analysis against the exact snapshot that was used — the FileMaker database is actively edited.
+:::
+
+## Path B: Live ODBC
+
+This queries the database in real time. Use it only when you need up-to-the-minute data or are writing an interactive tool.
+
+### Step 5B.1: Install FileMaker's ODBC driver
+
+The **FileMaker ODBC driver** ships with FileMaker Pro. Install it from the FileMaker installer's "Additional Tools" if it is not already present. On Windows, after installation it should appear in *ODBC Data Sources (64-bit) → Drivers* as `FileMaker ODBC`.
+
+### Step 5B.2: Enable ODBC sharing in FileMaker Pro
+
+1. Open `liver_tru_cut_medical.fmp12` in FileMaker Pro.
+2. **File → Sharing → Enable ODBC/JDBC Access…**
+3. Turn ODBC/JDBC sharing **On**.
+4. Set `All users` or specify an allowed account with a password.
+5. Keep FileMaker Pro running and the file open — when FileMaker closes, the ODBC service stops.
+
+### Step 5B.3: Install `pyodbc`
+
+`pyodbc` is deliberately **not** in `requirements.txt` (the file-export path should work without it). Install on demand:
+
+```{.bash}
+venv\Scripts\activate
+pip install pyodbc
+```
+
+### Step 5B.4: Discover the schema
+
+```{.python}
+from filemaker_io import list_tables_odbc, list_columns_odbc
+
+# Which tables (FileMaker calls them "Table Occurrences") are visible?
+for t in list_tables_odbc(uid="admin", pwd="yourpassword"):
+    print(t)
+
+# Columns of one table
+for name, type_name in list_columns_odbc("cases", uid="admin", pwd="yourpassword"):
+    print(f"{name}: {type_name}")
+```
+
+The defaults assume the database name is `liver_tru_cut_medical` (the `.fmp12` filename without extension) and the driver is `FileMaker ODBC`. Override with `database=`, `driver=`, or `dsn=` if your setup differs.
+
+### Step 5B.5: Run a query
+
+```{.python}
+from filemaker_io import read_odbc
+
+df = read_odbc(
+    "SELECT case_id, diagnosis, fibrosis_stage FROM cases",
+    uid="admin",
+    pwd="yourpassword",
+)
+df.head()
+```
+
+::: {.callout-warning}
+## Credentials belong in environment variables
+Never commit the ODBC password to the repo. In production code, read it from an environment variable or a credentials file outside version control:
+
+```{.python}
+import os
+df = read_odbc(
+    "SELECT ...",
+    uid=os.environ["FMP_USER"],
+    pwd=os.environ["FMP_PASSWORD"],
+)
+```
+:::
+
+### Smoke test from the command line
+
+```{.bash}
+python filemaker_io.py                  # list tables
+python filemaker_io.py "SELECT * FROM cases LIMIT 5"
+```
+
+The `__main__` block in `filemaker_io.py` is a minimal exploration helper — it prints the first rows of a query and the shape/columns of the result.
+
+
+# Phase 6: Upcoming work {#sec-upcoming}
+
+The following steps are planned but not yet implemented. Each becomes a new phase in this guide when completed.
+
+## Step 6.1: Document the FileMaker schema
+
+Use `list_tables_odbc()` / `list_columns_odbc()` (or the FileMaker *Manage → Database → Fields* menu) to produce a table listing every field that downstream code uses: name, type, meaning, example values, nullability. Save as `docs/filemaker_schema.md` in this repo and reference it from this guide.
+
+## Step 6.2: Join morphometry output with case metadata
+
+Write `morphometry_join.py` with a function `join_report(morphometry_xlsx, cases_df) -> pd.DataFrame` that:
+
+1. Parses the slide filename from each morphometry output directory.
+2. Looks up the corresponding case in the FileMaker export (by case ID or slide ID).
+3. Produces a long-format DataFrame suitable for statistical analysis: one row per (slide, class), with counts, clinical diagnosis, and any covariates of interest.
+
+Build it on top of `read_export` / `read_odbc` from `filemaker_io.py` — do not duplicate connection code.
+
+## Step 6.3: Batch processing helper
+
+Currently `main.py` requires manually editing two parallel lists. Replace with a helper that:
+
+1. Globs `K:\liver-tru-cut-medical\extractedData\**\*.svs`.
+2. Derives the matching output root automatically (e.g., mirror the relative path under `K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\`).
+3. Skips slides whose output already exists (idempotent re-runs).
+4. Logs progress and failures to a CSV so partial runs are resumable.
+
+## Step 6.4: Fix minor pipeline defects
+
+These are known and worth addressing during the next touch of `end2end.py`:
+
+- `.tiff` (double-f) is not in the iterator dispatch despite being advertised in the README (`end2end.py:74-89`).
+- `os.mkdir(morphometry_dir)` should be `os.makedirs(morphometry_dir, exist_ok=True)` so re-runs do not crash (`end2end.py:181`).
+- Morphometry `try/except Exception` swallows errors silently (`end2end.py:195-196`) — log filenames so failures are attributable.
+
+## Step 6.5: Dashboard / report
+
+A single HTML report per case that embeds the assembled visualizations, the morphometry table, and the case metadata from FileMaker. Candidate: Quarto with a parameterized `.qmd` template rendered per case.
+
+
+# Phase 7: Pathologist viewer {#sec-viewer}
+
+After the segmentation pipeline completes (@sec-internals), the per-slide output directory contains everything a pathologist needs to assess the model's predictions — but the raw outputs (`assembled/`, `morphometry/`, `morphometry_report.xlsx`) are not friendly to browse. Phase 7 wraps them in a **standalone OpenSeadragon-based web viewer** that mimics the experience of opening the slide in a real WSI viewer (QuPath, ImageScope, Sectra) while requiring no installation beyond what's already in `requirements.txt`.
+
+The viewer is **per-slide**: every pipeline output directory becomes its own self-contained mini-site. You can zip it and email it to a colleague.
+
+## What you get
+
+- **Pan and zoom** the whole slide via OpenSeadragon, identical to a clinical WSI viewer.
+- **Toggle "Source" ↔ "With predictions"** with one click (or keys `1` / `2`). The visual layer is an additive overlay on top of the source — pathologists always see the H&E slide; toggling adds the colored prediction overlay on top.
+- **Sidebar summary**: per-class cell counts, hepatocyte ratios (steatosis %, balloon dystrophy %), color legend, slide metadata (dimensions, MPP, magnification).
+- **Pathologist notes** that auto-save to your browser's `localStorage` and can be exported as JSON for handover.
+- **Keyboard shortcuts**: `1`/`2` toggle, `0` fit, `+`/`-` zoom, `f` fullscreen.
+- **NOT FOR CLINICAL USE** disclaimer is permanently in the header.
+
+## How it works
+
+The viewer consumes two **standard Microsoft Deep Zoom Image (DZI) pyramids** generated once per slide by `viewer/build_viewer.py`. They use **different formats** because they have different roles:
+
+```
+<output_root>/
+├── source.dzi              # Format="jpeg", tile_size=254, overlap=1
+├── source_files/{0..17}/   # JPEG tiles (.jpeg extension!) from the SVS via openslide-deepzoom
+├── visual.dzi              # Format="png",  tile_size=254, overlap=1
+├── visual_files/{0..17}/   # RGBA PNG tiles built from patches/predict_patches/ via PIL
+├── manifest.json           # slide ID, counts, class colors, dimensions
+├── viewer.html             # the page itself
+├── viewer.js               # logic
+└── viewer.css              # styling
+```
+
+The two layers play different roles:
+
+- **Source layer (JPEG)** — the H&E slide image, generated directly from the SVS pyramid via `openslide.deepzoom.DeepZoomGenerator`. Always visible, full opacity. This is the "what the pathologist would see at the microscope" view.
+- **Visual layer (PNG, transparent overlay)** — a colored prediction mask. Background pixels (model class 0) are **fully transparent**; classes 1–5 use their `main.py` color at `OVERLAY_ALPHA = 140` (~55% opacity). When toggled on, OpenSeadragon composites it over the source layer using alpha blending.
+
+Both DZIs are loaded as overlapping `TiledImage` items in OpenSeadragon's world via the **wrapper-object form** of `tileSources`:
+
+```{.javascript}
+tileSources: [
+  { tileSource: 'source.dzi', x: 0, y: 0, width: 1, opacity: 1 },
+  { tileSource: 'visual.dzi', x: 0, y: 0, width: 1, opacity: 0 },
+]
+```
+
+The explicit `x: 0, y: 0, width: 1` is **load-bearing** — without it, OSD's default behavior is to lay multiple tile sources out **side-by-side** in the world, not overlapping. With explicit positioning both layers occupy the same world rectangle and align pixel-for-pixel. The toggle simply changes the visual layer's opacity between 0 and 1.
+
+::: {.callout-important}
+## Tile filename extension MUST match the DZI XML `Format` attribute
+OpenSeadragon constructs tile URLs as `<basename>_files/<level>/<col>_<row>.<format>` using the literal `Format` string from the DZI XML. So:
+
+- `Format="jpeg"` → tiles must end in `.jpeg` (NOT `.jpg`)
+- `Format="png"` → tiles must end in `.png`
+
+This is the source of a real bug we hit: an early version of `build_viewer.py` saved source tiles as `.jpg` while declaring `Format="jpeg"`, and **every single tile 404'd** — the viewer rendered as a black viewport. The current version saves source tiles as `.jpeg` and visual tiles as `.png`. If you ever modify the build script, do not change one without changing the other.
+:::
+
+The pattern matches standard static WSI hosting (e.g., the `pathologyatlas/lymphocytic-gastritis` reference: 254 px tiles, 1 px overlap, JPEG) — there is no custom tile source code in the JS, just the standard OSD multi-image overlay flow.
+
+## Step 7.1: Build the viewer for one slide
+
+```{.bash}
+venv\Scripts\activate
+python viewer\build_viewer.py "K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\ANON902ITK1MA\ANON902ITK1MA_1_1"
+```
+
+This:
+
+1. Auto-discovers the source SVS at `K:\liver-tru-cut-medical\extractedData\<case>\<slide>.svs` (or use `--svs <path>` to override).
+2. **Builds the source DZI** by reading the SVS pyramid via `openslide.deepzoom.DeepZoomGenerator`. Row-parallel across 12 worker processes by default. Source tiles are JPEG.
+3. **Builds the visual DZI** as a transparent PNG overlay generated from `patches/predict_patches/predict_<x>_<y>.png` (the per-pixel class index masks the segmentation pipeline emitted in @sec-internals). Each level-17 DZI tile is built by:
+   - Locating the predict patches that overlap the tile's slide-pixel region
+   - Reading their class indices into a tile-sized `numpy` mask
+   - Looking up the class color through a 256-entry RGBA LUT (class 0 → fully transparent; classes 1–5 → class color with `OVERLAY_ALPHA = 140`)
+   - Saving as RGBA PNG
+
+   Lower DZI levels are built by 2× downsampling the level above with LANCZOS resampling — the alpha channel is preserved so transparent pixels stay transparent. Row-parallel like source.
+4. Reads `morphometry/morphometry_report.xlsx` and writes `manifest.json`.
+5. Copies `viewer.html` / `viewer.js` / `viewer.css` into the output directory.
+6. Starts `python -m http.server` on port 8000 and opens your browser at `http://127.0.0.1:8000/viewer.html`.
+
+Pass `--no-serve` to skip step 6 (for unattended batch builds) and `--workers N` to change the parallelism. Pass `--source-only` or `--visual-only` to rebuild just one DZI — useful when iterating on viewer code or fixing one half of a build.
+
+::: {.callout-note}
+## Build time and disk (measured on a real slide)
+On a 20-core workstation with 12 worker processes, the example slide `ANON902ITK1MA_1_1.svs` (93,623 × 42,387 px, 1,565 predict patches) measured:
+
+| Stage | Time | Tiles |
+|---|---:|---:|
+| Source DZI (openslide → JPEG) | 10.9 min | 50,123 written, 32,304 skipped |
+| Visual DZI level 17 (predict patches → PNG) | 0.5 min | 2,965 written, 58,658 skipped |
+| Visual DZI lower levels (downsample) | ~1.5 min | small |
+| **Total** | **~13 min** | |
+
+Disk: ~13 GB source pyramid + ~5–10 MB visual pyramid (the visual is dramatically smaller because it's RGBA PNGs of mostly-transparent regions which compress very well). The source pyramid dominates because each JPEG tile is ~3 KB and there are 50k of them.
+:::
+
+::: {.callout-warning}
+## Why visual is so much smaller than source
+A common surprise: source.dzi produces ~50k tiles totaling ~13 GB while visual.dzi produces only ~3k tiles totaling a few MB. There are two reasons:
+
+1. **Visual is a sparse overlay**, not a dense image. We only write tiles where the predict patches contain at least one non-background pixel. Pure-glass and all-class-0 regions get no visual tile at all (~95% skip rate at level 17).
+2. **PNG compression of mostly-transparent RGBA tiles is extremely efficient**. A 254×254 tile with one small colored region surrounded by transparency compresses to ~500 bytes. The same tile as JPEG (with composited source pixels) would be ~3–5 KB.
+
+This is the right outcome — the overlay carries only the prediction information, the source carries all the slide pixels.
+:::
+
+## Step 7.2: Sparse tile skipping (the empty-region optimization) {#sec-sparse-skip}
+
+::: {.callout-important}
+## Reference: why some tiles are missing
+The build script **deliberately skips DZI tiles that fall outside the tissue region**. This is the most important detail of how the viewer is constructed and easy to forget later.
+:::
+
+**The mechanism.** Both pyramids are built sparse-aware, but they use slightly different sparseness criteria:
+
+- **Source DZI** skips tiles whose level-0 region does not overlap **any 2500×2500 grid cell that contains at least one predict patch**. The grid is derived from `patches/predict_patches/predict_<x>_<y>.png` filenames at build start. Skipped tiles are not written to disk; OSD requests them and gets 404, which is fine because the navigator/viewport know not to render them.
+- **Visual DZI** skips tiles whose region either (a) does not overlap any predict patch at all, OR (b) overlaps patches that are 100% class 0 (background). That second filter exists because many patches that passed the segmentation pipeline's `std() ≥ 10` filter still contain only background-class predictions.
+
+**Why we do it.**
+
+| Aspect | With sparse skipping (default) | Without (full coverage) |
+|---|---|---|
+| Build time | ~11 min for source DZI, <1 min for visual DZI | ~18–20 min source, several minutes visual |
+| Disk per slide | ~13 GB source + ~5–10 MB visual | ~22+ GB source + ~50+ MB visual |
+| What pathologist sees | Tissue surrounded by **white slide background**; glass regions outside tissue render as **black** in the viewport (no tile data) | Whole physical slide including white glass margins |
+
+For the example slide `ANON902ITK1MA_1_1.svs` (94k × 42k px, 1,565 predict patches):
+
+- **Source DZI**: 50,123 tiles written + 32,304 skipped (~39% skip rate)
+- **Visual DZI level 17**: 2,965 tiles written + 58,658 skipped (~95% skip rate)
+
+The visual layer's much higher skip rate is because the visual filter is stricter: a tile must overlap a predict patch AND that patch's relevant region must contain at least one non-background pixel.
+
+**Why this is the right default for assessment use.** The empty regions of the slide contain no tissue and therefore no information the pathologist needs to assess for hepatocyte morphology. Showing them as black voids in the viewport focuses attention on the diagnostic regions and saves significant build time and disk. The source/visual layers stay aligned because they share the underlying sparse grid.
+
+**When to override (and how).** If you ever need the *full* slide rendered (including glass margins) — for example, to demonstrate the workflow to someone unfamiliar with biopsy geometry, or to verify scanning artifacts at the slide edges — `build_viewer.py` does not currently expose a `--full-source` flag. To enable full coverage, edit `main()` so `canvas_set` becomes a frozenset of every (col, row) in the grid (or remove the sparse check entirely from `_source_render_row`), and rebuild with `--source-only`.
+
+**Visual DZI is always sparse.** There is no useful overlay content outside tissue regions, and the all-background tile filter is required to keep the visual pyramid small. Removing the visual sparse logic would inflate the visual pyramid by ~20× with no extra information.
+
+## Step 7.3: Open the viewer
+
+After `build_viewer.py` finishes (or while it's still serving):
+
+```
+http://127.0.0.1:8000/viewer.html
+```
+
+The browser opens automatically unless you passed `--no-serve`. Stop the server with `Ctrl+C` in the terminal.
+
+::: {.callout-tip}
+## Sharing a viewer
+Each slide's output directory is fully self-contained. To share with a colleague:
+
+1. Stop the server (`Ctrl+C`).
+2. Zip the entire `<output_root>` (you may want to exclude `assembled/`, `patches/` to save space — they are not needed by the viewer once the DZIs are built).
+3. The recipient unzips, runs `python -m http.server` from the unzipped directory, opens `http://127.0.0.1:8000/viewer.html`. No Python packages or model weights required on the recipient's machine.
+:::
+
+## Step 7.4: Notes and export
+
+The right sidebar has a free-text **Notes** field. Anything you type is saved to your browser's `localStorage` (keyed by slide ID), persists across reloads, and stays on your machine — nothing is sent to any server. The "Download as JSON" button packages your notes plus the slide counts into a small JSON file you can save next to the case.
+
+::: {.callout-warning}
+## Notes are local to one browser
+Because notes live in `localStorage`, opening the same slide on a different machine, in a different browser, or in incognito mode will show **no notes** even if you wrote some elsewhere. Use the "Download as JSON" button if you need to move notes between machines.
+:::
+
+## Architecture decisions
+
+A few non-obvious design decisions worth knowing about for future work. These reflect what was **actually built** after several iterations — earlier rejected approaches are listed in the "Pitfalls we hit" section below so you don't repeat them.
+
+| Decision | Rationale |
+|---|---|
+| **Standard DZI**, not custom tile source | OpenSeadragon's DZI support is the most battle-tested code path. Identical pattern to `pathologyatlas/lymphocytic-gastritis` and any number of other static WSI hosts. Custom tile sources were considered and rejected because they require hand-rolled pyramid math that DZI already solves. |
+| **Source = JPEG from openslide-deepzoom; Visual = PNG built from `predict_patches/`** | Two completely different generators, because the two layers carry different information and have different requirements. Source is dense H&E content best stored as JPEG and most efficiently read from the SVS pyramid via openslide. Visual is a sparse colored overlay that must support transparency to composite over source — RGBA PNG is the only option, and the data source is `patches/predict_patches/predict_<x>_<y>.png` directly, not the assembled visual canvases. |
+| **Why not the assembled visual canvases?** | The `assembled/visual/*.jpeg` canvases are 2500×2500 with mostly **black background** because `ImageAssembler` only pastes the 1–3 patches per canvas that passed the `std() ≥ 10` tissue filter — the rest of each canvas is empty black. Reading from these canvases produces an overlay that's mostly black noise at low zoom levels (we built it once, it was wrong, threw it out). Reading from `predict_patches/` directly bypasses the canvas-stitching artifacts and gives correct per-pixel class data. |
+| **Visual = transparent overlay, not a separate alternate view** | An earlier design had source and visual as alternate "views" you switched between (toggle replaces source with visual). The current design has source as a permanent base layer with visual as an additive overlay (toggle just changes overlay opacity). This is better UX — pathologists always see the slide; the overlay is "extra information" they can turn on or off. It also means the toggle doesn't depend on both layers being the same dimensions / having identical tile coverage. |
+| **OSD `tileSources` wrapper-object form with explicit `x, y, width`** | OSD's default behavior with multiple bare-string `tileSources` is **side-by-side**, not overlapping (we hit this — the viewport rendered as black because source ended up to the left of where the viewport was looking). Using `[{tileSource: 'source.dzi', x: 0, y: 0, width: 1, opacity: 1}, {tileSource: 'visual.dzi', x: 0, y: 0, width: 1, opacity: 0}]` forces both into the same world rectangle. The `open` handler also defensively re-pins the visual item's bounds to match source in case OSD ignored the `width: 1` for the second item. |
+| **No `pyvips` dependency** | `pyvips` would be faster and the standard tool for DZI generation, but installing libvips on Windows requires either conda (not the user's preferred env) or a manual binary download. The pure-PIL path is slower but uses only packages already in `requirements.txt`. The build is one-time per slide so the speed cost is acceptable. |
+| **Multiprocessing across rows**, not levels | An earlier implementation parallelized one level per worker, leaving 11 of 12 workers idle while level 17 (~62k tiles) finished on one. Switching to row-level work units gives full 12-way parallelism on the heavy levels and shortened source build from ~50 min to ~11 min on a 20-core machine. |
+| **Sparse tile skipping for both layers** | See @sec-sparse-skip above. Source uses a 2500×2500 canvas-grid sparse check derived from `predict_patches/`. Visual uses a stricter check (must overlap a patch AND the patch must contain non-background pixels in the relevant region). |
+| **Tiles 254 + overlap 1** | Matches the lymphocytic-gastritis reference exactly and is OSD's recommended default. Smaller tiles mean more files but smoother zoom transitions. |
+| **Top-level placement** | `viewer.html` lives at the root of `<output_root>`, not in a `viewer/` subdirectory, so the URL is just `/viewer.html` with no path prefix. Per user preference. |
+| **Notes in localStorage** | Zero infrastructure. Can be exported as JSON when handover is needed. A network-backed notes store is out of scope for v1. |
+| **`OVERLAY_ALPHA = 140`** | The visual layer uses ~55% alpha for class colors. Lower (100) makes the overlay too subtle to read against H&E; higher (180+) hides the underlying tissue morphology. 140 is a compromise that lets pathologists see both. Defined as a single constant in `build_viewer.py` so it's easy to change. |
+
+## Pitfalls we hit (so you don't have to)
+
+These are things that broke during development. Documented here as a reference — if a future version of the viewer breaks in a similar way, check these first.
+
+::: {.callout-important}
+## Pitfall 1 — `Format="jpeg"` requires `.jpeg` extension, not `.jpg`
+OpenSeadragon constructs tile URLs as `<basename>_files/<level>/<col>_<row>.<format>` using **the literal `Format` string from the DZI XML**. An early version of `build_viewer.py` saved source tiles as `.jpg` while declaring `Format="jpeg"` — every single tile 404'd and the viewport rendered as solid black. The current version writes `.jpeg` and includes a comment explaining the contract. Same rule for visual: `Format="png"` → `.png` extension. **Do not change the file extension without updating the DZI XML in lockstep, and vice versa.**
+:::
+
+::: {.callout-important}
+## Pitfall 2 — Multiple `tileSources` default to side-by-side, not overlapping
+Passing `tileSources: ['source.dzi', 'visual.dzi']` (an array of bare strings) to OpenSeadragon does NOT overlap them. OSD treats this as a "collection" mode and lays the items out side-by-side in the world. The viewport ends up centered in empty space between the two layers, which renders as black. **Always use the wrapper-object form with explicit `x, y, width` when overlaying multiple DZIs.** And use `viewer.world.getItemAt(1).setPosition(...)` defensively in the `open` handler.
+:::
+
+::: {.callout-important}
+## Pitfall 3 — The assembled `visual/` canvases are mostly black
+`ImageAssembler` creates a 2500×2500 black canvas per grid cell and pastes only the 1–3 patches per canvas that passed the segmentation pipeline's tissue filter. The rest of each canvas stays black background. **Do not use these canvases as the source of truth for an overlay layer** — read from `patches/predict_patches/` directly instead. (We tried the canvas approach first; the resulting overlay was black noise at low zoom because the downsampling propagated the black background through the pyramid.)
+:::
+
+::: {.callout-tip}
+## Pitfall 4 — Workers can be wrong-Python
+On a Windows system with both miniconda and a project venv, `python` may resolve to miniconda's interpreter, which doesn't have the project's pinned dependencies. If `build_viewer.py` runs at unexpected speed, fails to import openslide-python, or behaves oddly: **always invoke as `venv\Scripts\python.exe viewer\build_viewer.py …`**, never bare `python …`. The same caution applies to the segmentation pipeline (`main.py`).
+:::
+
+## Things this viewer does NOT do (yet)
+
+Deferred to a future iteration; documented here so they're not lost:
+
+- **Per-class polygon overlays.** The viewer's overlay is a raster — colored pixels per class. It cannot show "only the steatosis polygons" or filter by class. That requires vectorizing the prediction masks (the same `cv2.findContours` work the QuPath integration plan calls for) and rendering polygons in OpenSeadragon's overlay system. Worth doing but a separate task.
+- **Click-a-cell-to-see-class.** Would require dumping per-cell metadata from the morphometry stage as a queryable spatial index (R-tree or similar). Not currently produced by `morphometry/counter.py`.
+- **Multi-slide cohort dashboard.** Once `filemaker_io.py` is wired up and we have ≥5 processed slides, a cohort-level overview (slide list, sortable counts, group comparisons keyed off the FileMaker case metadata) becomes useful. Out of scope until the data set grows.
+- **Per-canvas counts.** The sidebar shows whole-slide totals. It does not update with the counts from the canvas currently centered in the viewport. The pipeline doesn't currently emit per-canvas counts.
+- **NAS/SAF binning.** The sidebar shows raw percentages (steatosis, balloon dystrophy) computed against the hepatocyte denominator. It does not bin them into NAS / SAF semi-quantitative grades because the model has not been validated against pathologist NAS scores; presenting a NAS grade directly would risk being read as a clinical recommendation.
+- **`--full-source` flag.** Currently sparse-skip is hardcoded as the default. To get a full slide render, edit the sparse check in `main()` and rebuild with `--source-only`.
+- **Adjustable overlay opacity slider.** Currently the toggle is binary (overlay on/off at full `OVERLAY_ALPHA = 140`). A 0–100% slider would let pathologists pick their preferred blend. Trivial to add.
+- **Numbered morphometry view.** A third toggle showing `morphometry/*_vis.png` (the per-canvas instance visualizations with numbered cells) was considered. Skipped for v1 to keep the toggle UI simple; the files are still on disk in `morphometry/` if you want to browse them in any image viewer.
+
+
+# Phase 8: Cohort viewer (Flask backend) {#sec-cohort}
+
+Phase 7 produced a per-slide static viewer. This phase replaces it with a **single Flask backend** that serves the entire cohort, generating DZI tiles on-demand from the SVS file (source) and from `predict_patches/` (visual). The change has two big effects:
+
+1. **Eliminates the multi-gigabyte source pyramid per slide.** The earlier static `build_viewer.py` produced a `source_files/` directory containing 50,000+ JPEG tiles per slide. On K: drive's 256 KB-cluster filesystem each tile occupied a quarter-megabyte slot regardless of its actual ~4 KB content, ballooning the on-disk footprint to ~13 GB per slide. The on-demand backend writes **zero tile files**, so the slot waste disappears. Source tiles still take 5–10 ms each to generate from openslide, but for an interactive viewer that's imperceptible.
+2. **Enables a cohort index page.** A single backend knows about every processed case, so it can serve a top-level index listing all of them with thumbnails of class distribution, total cell count, steatosis %, balloon %, and a click-to-open link. Click → opens the per-case viewer; the viewer header now has a "← Cohort" link to navigate back. This is the natural multi-case browsing UX you'd expect from a real WSI viewer.
+
+The static `build_viewer.py` is **kept around** as an opt-in handover tool: if you ever need a fully self-contained, no-backend, zip-and-email case (e.g. to send to a pathologist who only has a browser), you can still generate one. The cohort backend is the daily-use mode; the static build is the occasional-handover mode.
+
+## What the backend serves
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Cohort index page (Jinja-rendered HTML; lists every case under `pipeline-output/`) |
+| `GET /case/<case>/<slide>/` | Per-case viewer page (same `viewer.html` from Phase 7) |
+| `GET /case/<case>/<slide>/manifest.json` | Slide metadata + counts (built fresh from morphometry_report.xlsx + openslide) |
+| `GET /case/<case>/<slide>/source.dzi` | DZI XML for source layer (`Format="jpeg"`) |
+| `GET /case/<case>/<slide>/source_files/{level}/{col}_{row}.jpeg` | JPEG tile from `openslide.deepzoom.DeepZoomGenerator.get_tile()`, encoded in memory |
+| `GET /case/<case>/<slide>/visual.dzi` | DZI XML for visual layer (`Format="png"`) |
+| `GET /case/<case>/<slide>/visual_files/{level}/{col}_{row}.png` | RGBA PNG tile built from overlapping `predict_patches/predict_<x>_<y>.png` files via the class LUT, encoded in memory |
+| `GET /case/<case>/<slide>/notes.json` | Pathologist notes for this case (server-side) |
+| `POST /case/<case>/<slide>/notes.json` | Save notes (writes `pipeline-output/<case>/<slide>/notes.json`) |
+| `GET /case/<case>/<slide>/viewer.html\|.js\|.css` | Static viewer assets |
+
+**Cases are discovered** by walking `K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\<case>\<slide>\` for any directory containing `morphometry/morphometry_report.xlsx` (the natural sentinel produced by `main.py`). Discovery runs **on every cohort page load**, so newly-processed slides appear without restarting the server.
+
+**Per-case state** (openslide handle, DeepZoomGenerator, predict patch index) is held in an LRU cache (`@lru_cache(maxsize=8)`) so multiple tile requests for the same case don't reopen the SVS file. openslide is not thread-safe, so each Case has a `threading.Lock` and source-tile requests serialize on it.
+
+## Step 8.1: Install Flask
+
+```{.bash}
+venv\Scripts\activate
+pip install flask
+```
+
+This is a single dependency (~6 MB pure Python). It's been added to `requirements.txt` so a fresh install picks it up automatically.
+
+## Step 8.2: Start the server
+
+```{.bash}
+venv\Scripts\python.exe viewer\server.py
+```
+
+The server prints the discovered cohort, starts on `http://127.0.0.1:8000/`, and (by default) opens your browser to the cohort index. CLI flags:
+
+- `--port 8000` — change the port
+- `--host 127.0.0.1` — bind address (use `0.0.0.0` to accept connections from other machines on the LAN)
+- `--no-browser` — don't auto-open the browser (useful for headless / unattended runs)
+
+Press `Ctrl+C` to stop the server. There is no daemonization — start it in a terminal you keep open.
+
+## Step 8.3: Cohort index page
+
+The index lives at `/`. It shows one card per processed case with:
+
+- Case folder name
+- Slide name
+- Slide dimensions, MPP, magnification (read from openslide)
+- Total cell count
+- Per-class color bar showing the distribution at a glance
+- Steatosis % and Balloon dystrophy % computed against the hepatocyte denominator (`relatively_normal + steatosis + balloon_dystrophy`)
+- "Open viewer →" link
+
+The cards are sortable client-side by case ID, total cells, steatosis %, or balloon % via a dropdown at the top.
+
+## Step 8.4: Per-case viewer
+
+Clicking a card navigates to `/case/<case>/<slide>/` which serves the same `viewer.html` from Phase 7 — Source/With predictions toggle, sidebar with counts/ratios/legend, OpenSeadragon multi-image overlay. The only differences when served by the backend:
+
+- Header shows a small **"← Cohort"** button on the left that goes back to `/`. (The same `viewer.html` served as a static snapshot has no back link — the link is shown only when `manifest.json` includes a `back_url` field, which the backend adds.)
+- **Notes are server-side**: the textarea reads from `GET notes.json` on load and writes back via `POST notes.json` after each edit. Notes follow the case across machines, browsers, and incognito windows. When the textarea hits an offline or non-200 response, it falls back to `localStorage` so notes are never lost.
+
+## Step 8.5: Disk impact (the win)
+
+Comparing the two modes for one slide (`ANON902ITK1MA_1_1.svs`, 93,623 × 42,387 px):
+
+| Item | Static `build_viewer.py` (Phase 7) | Backend (Phase 8) |
+|---|---:|---:|
+| `source.dzi` + `source_files/` | **~13 GB** (50,123 JPEG tiles, 256 KB cluster slots) | **0** (served from openslide) |
+| `visual.dzi` + `visual_files/` | ~1.2 GB (4,662 PNG tiles, cluster overhead) | **0** (rendered from predict_patches) |
+| `manifest.json`, viewer.html/js/css | a few KB | **0** (served by Flask) |
+| `assembled/`, `morphometry/`, `patches/` | ~2.7 GB (unchanged) | ~2.7 GB (unchanged) |
+| **Total per slide** | **~17 GB** | **~2.7 GB** |
+| **For 50 slides** | ~850 GB | **~135 GB** |
+
+The backend adds latency at view time (5–10 ms per source tile, 3–8 ms per visual tile) but a typical viewport requires only ~10–30 visible tiles, so the user-perceived "tile pop-in" delay is well under 200 ms even at full zoom-out — comparable to clicking around in QuPath.
+
+## Step 8.6: When to use static mode instead
+
+`viewer/build_viewer.py` is still useful for **zip-and-email handover**: if you need to send a single case to a colleague who has only a browser and no Python, run the static build to produce a fully self-contained directory:
+
+```{.bash}
+venv\Scripts\python.exe viewer\build_viewer.py "K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\<case>\<slide>"
+```
+
+The output directory contains `viewer.html` + the DZI pyramids and is ready to be served by `python -m http.server` from any machine with no setup. Use this only when you actually need the standalone artifact — for daily review, the backend is the right tool.
+
+## Architecture decisions specific to the backend
+
+| Decision | Rationale |
+|---|---|
+| **Flask** (not FastAPI / `http.server`) | Mature, minimal, single dependency. The openslide-python project's own `deepzoom_server.py` example uses Flask, so this is the well-trodden path. FastAPI would add `uvicorn` + async machinery for no benefit at our scale. `http.server.BaseHTTPRequestHandler` would work but requires hand-rolling URL routing. |
+| **`@lru_cache(maxsize=8)` per case** | Opening an SVS via openslide takes ~50 ms; we don't want that on every tile request. Caching 8 cases means a typical pathologist reviewing one or two slides at a time is always hitting cached state. The LRU evicts old cases when memory pressure isn't an issue (each case holds an `OpenSlide` handle, which is small). |
+| **Per-case `threading.Lock` around `dz.get_tile()`** | openslide is process-safe but **not thread-safe**. Without the lock, concurrent tile requests on the same case crash with `OpenSlideError`. The lock serializes per case but allows different cases to be served in parallel. |
+| **Visual tiles built per-tile, not pre-computed** | Each visual tile loads 1–4 predict patches (depending on zoom level), builds a tile-sized class mask, applies the LUT, and encodes RGBA PNG in memory. ~3–8 ms per tile. Faster than pre-computing the visual pyramid AND eliminates the pyramid's disk footprint. The class index → RGBA mapping is a single numpy LUT lookup. |
+| **NEAREST resize for predict patches at low zoom levels** | At low DZI levels each tile covers a large slide area, so the predict patches must be downsampled to fit into the 254×254 tile. We use `Image.NEAREST` (not LANCZOS) so that class indices are preserved exactly — no averaging that would create invalid intermediate values. Fine for visualization at zoomed-out levels. |
+| **Manifest built per-request, not cached** | The manifest is small (~1 KB) and depends on the case's morphometry_report.xlsx. Reading it fresh on every request means edits to the xlsx are visible immediately without restarting the server. The Case object itself caches the parsed counts. |
+| **Cohort discovery on every index page load** | Walking `pipeline-output/` to count cases is cheap (~ms even with hundreds of slides) because we only stat() for `morphometry_report.xlsx`. Doing it per-request means new slides appear automatically. |
+| **Notes server-side at `notes.json` per case** | Notes were originally in browser `localStorage` (Phase 7), which limited them to one browser per machine. With a backend, `notes.json` next to the case is the natural place. The `viewer.js` falls back to localStorage if the server is unreachable, so the static snapshot mode still works. |
+| **Static viewer.html / viewer.js / viewer.css served per-case URL** | Simpler than introducing a `/static/` URL prefix. The Flask route just sends the file from `viewer/` for any `/case/<case>/<slide>/viewer.<ext>` URL. Same file on disk, multiple URLs. |
+
+## Pitfalls specific to the backend
+
+::: {.callout-important}
+## Pitfall — openslide thread-safety
+openslide-python's `OpenSlide` object is not thread-safe, even for read-only operations. If two threads call `dz.get_tile()` on the same `DeepZoomGenerator` concurrently, you get `OpenSlideError: cannot read from a closed slide` or sporadic black tiles. The backend uses a `threading.Lock` per case to serialize. If you ever switch to a multi-process backend (gunicorn, uWSGI), each worker process opens its own `OpenSlide` handle and the lock becomes unnecessary — but be sure each process has its own handle, NOT a shared one.
+:::
+
+::: {.callout-important}
+## Pitfall — DZI tile coordinate math
+When converting from DZI tile (level, col, row) to slide level-0 pixel coordinates, account for OpenSeadragon's tile **overlap** (1 px on each side except the slide edges). The visual tile renderer in `server.py::render_visual_tile` uses `OVERLAP if col + 1 < cols else 0` to add the right-edge overlap only when there is one. Getting this wrong causes the visual overlay to be misaligned with the source by 1–2 pixels at each tile boundary, which is visible as a thin glowing edge around tissue regions when toggled.
+:::
+
+::: {.callout-tip}
+## Pitfall — case-discovery sentinel
+The backend discovers cases by looking for `morphometry/morphometry_report.xlsx`. If you have a half-processed case (e.g. the segmentation crashed at Stage 3), it won't appear in the cohort. This is intentional — only fully-processed cases should be browsable. To force-include a case for debugging, touch the report file: `touch K:\…\<case>\<slide>\morphometry\morphometry_report.xlsx`. Don't do this in normal use.
+:::
+
+## Step 8.7: Performance — what's already done and what's still on the table {#sec-cohort-perf}
+
+The backend trades a small per-tile latency cost (against the previous Phase 7 static-file mode) for the elimination of ~14 GB of pre-generated pyramid per slide. Two layers of caching are **already in place** to keep the latency cost from being noticeable in normal use, and three additional optimizations are documented here for when (if) the current setup becomes a bottleneck.
+
+### Already in place
+
+| Optimization | Location | Effect |
+|---|---|---|
+| **In-process LRU tile-bytes cache** (`@lru_cache(maxsize=2000)` on `cached_source_tile()` and `cached_visual_tile()`) | `viewer/server.py` `TILE_CACHE_SIZE` | First request renders + encodes (~10–140 ms depending on level); every subsequent server-side hit returns the cached bytes in ~3 ms. ~10–20 MB RAM per cache. |
+| **HTTP `Cache-Control: public, max-age=31536000, immutable`** on tile responses | `viewer/server.py` `TILE_CACHE_HEADER` and `_tile_response()` | Browsers cache tiles for one year and never revalidate. Panning back, toggling Source/With predictions, page reloads, opening a case from the cohort index — all instant. Tile URLs are deterministic per `(case, level, col, row)`, so this is safe. |
+| **JPEG quality 80** (was 85) | `viewer/server.py` `JPEG_QUALITY` | ~10% smaller files, ~10% faster encode, no perceptible visual difference for assessment. |
+| **PNG `compress_level=3`** for visual tiles | `viewer/server.py` `cached_visual_tile()` | Faster than the default `compress_level=6` at the cost of ~5% larger files. |
+| **Sparse-skip 404 caching** | `cached_visual_tile()` returns `None` for empty regions | Repeated requests for empty regions don't re-walk the predict-patch lookup. |
+
+### Three optimizations on the shelf (in priority order)
+
+These are documented so future-you (or future-Claude) can pick them up without re-discovering the design.
+
+#### Optimization 1: pool of openslide handles per case
+
+**Why.** openslide is process-safe but not thread-safe. The current backend uses a single `OpenSlide` handle per `Case` plus a `threading.Lock`, so concurrent tile requests for the **same case** serialize. OSD typically requests 10–30 visible tiles in parallel, so the per-case lock is the bottleneck for first-time loads of a fresh region.
+
+**What to build.** Replace the single `slide` + `dz` + `lock` fields on `Case` with a pool of `(slide, dz)` handles + a `queue.Queue`. Tile rendering checks out a handle, uses it, returns it to the queue. Pool size of 4 gives roughly 4× speedup on cold tile bursts.
+
+**Sketch:**
+
+```{.python}
+import queue
+POOL_SIZE = 4
+
+@dataclass
+class Case:
+    # ... existing fields, but replace `slide`, `dz`, `lock` with:
+    handle_pool: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=POOL_SIZE))
+
+def _build_case(...) -> Case:
+    case = Case(...)
+    for _ in range(POOL_SIZE):
+        slide = openslide.OpenSlide(str(svs_path))
+        dz = DeepZoomGenerator(slide, tile_size=TILE_SIZE, overlap=OVERLAP, limit_bounds=False)
+        case.handle_pool.put((slide, dz))
+    return case
+
+# in cached_source_tile:
+slide, dz = case.handle_pool.get()
+try:
+    tile = dz.get_tile(level, (col, row))
+finally:
+    case.handle_pool.put((slide, dz))
+```
+
+**Cost.** 4× memory per case (each `OpenSlide` handle ~2 MB → +6 MB per case, ~50 MB for the LRU's 8 cases). Slightly more complex `Case` lifecycle.
+
+**When to actually do it.** If panning a fresh region at high zoom feels stuttery, profile with `time` on individual tile requests; if the per-case lock is contended, this is the fix.
+
+#### Optimization 2: pre-warm low DZI levels at server startup
+
+**Why.** The very first time you click a case from the cohort index, the viewer loads the lowest-numbered DZI levels (the "fit-to-viewer" thumbnail). Those tiles are not in the in-process cache yet, so they go through openslide. Pre-warming them at startup makes the first cohort-card → click → viewer transition feel instant.
+
+**What to build.** After server startup but before serving the first request, walk every discovered case and call `cached_source_tile(case_name, slide_name, level, col, row)` for every `(level, col, row)` in levels 0 through 9 (or wherever `dz.level_tiles[level]` first exceeds 1). Same for `cached_visual_tile`. Total pre-warm cost: a few seconds per case for the lowest 9–10 levels.
+
+**Sketch:**
+
+```{.python}
+def prewarm(cohort: list[dict]) -> None:
+    print(f"[prewarm] heating tile caches for {len(cohort)} case(s)...")
+    t0 = time.time()
+    n = 0
+    for entry in cohort:
+        case = get_case(entry["case"], entry["slide"])
+        if case is None:
+            continue
+        for level in range(min(10, case.dz.level_count)):
+            cols, rows = case.dz.level_tiles[level]
+            for col in range(cols):
+                for row in range(rows):
+                    cached_source_tile(case.case_name, case.slide_name, level, col, row)
+                    cached_visual_tile(case.case_name, case.slide_name, level, col, row)
+                    n += 1
+    print(f"[prewarm] {n} tiles in {time.time() - t0:.1f}s")
+```
+
+Call this once from `main()` after `discover_cohort()` and before `app.run()`. Add a `--no-prewarm` flag to skip it for fast iteration.
+
+**Cost.** Server startup time goes from ~instant to ~5–15 seconds per case for the first 10 levels. RAM usage goes up by ~5 MB per case (the cache fills with ~hundreds of low-level tile bytes). Still well within the 20 MB cache budget per case.
+
+**When to actually do it.** If clicking a case card and seeing a black screen for >1 second feels bad, this is the fix.
+
+#### Optimization 3: switch from `compress_level=3` to `compress_level=1` for visual PNGs
+
+**Why.** PIL's PNG encoder dominates visual tile encoding cost. `compress_level=1` is ~30% faster than the current `compress_level=3` at the cost of ~15% larger PNG files.
+
+**What to build.** One-line change in `cached_visual_tile()`:
+
+```{.python}
+img.save(buf, "PNG", optimize=False, compress_level=1)
+```
+
+**Cost.** Visual tiles get ~15% larger on the wire and in the in-process cache. The cache size budget needs no adjustment because PNG tiles are already small.
+
+**When to actually do it.** Only if profiling shows visual tile encoding is a meaningful fraction of cold-load latency. With the current LRU + browser cache, each visual tile is encoded once per server lifetime, so this optimization is the lowest priority.
+
+### Other knobs (lower priority, listed for completeness)
+
+- **Switch to `gunicorn` / `waitress`** for a multi-process WSGI server. Each worker process opens its own openslide handle pool, so the per-case lock contention disappears entirely. Recommended only if you ever run the backend behind a real reverse proxy / for multiple users.
+- **Disk-based tile cache** (write cache misses to a small SQLite blob store keyed by `(case_id, level, col, row)`). Persists across server restarts. Worth doing only if server restarts become a common operation; otherwise the in-process LRU + browser cache cover the same ground without filesystem state.
+- **Replace PIL with Pillow-SIMD** in the venv. Drop-in replacement, ~3-5× faster image operations on x86-64. Requires `pip install pillow-simd` after `pip uninstall pillow`. Affects every PIL operation in the project (not just the viewer), so test the segmentation pipeline after switching.
+
+## What this phase does NOT do (yet)
+
+- **No authentication.** The backend binds to `127.0.0.1` by default and is single-user. If you `--host 0.0.0.0` to expose it on the LAN, anyone on that LAN can access patient data. Add a reverse proxy with auth before doing that.
+- **No multi-user notes / locking.** Two pathologists editing notes for the same case at the same time will overwrite each other (last write wins). Out of scope until there are actually two users.
+- **No openslide handle pooling, no pre-warming, no Pillow-SIMD.** All deferred — see @sec-cohort-perf for the design and "when to actually do it" guidance.
+- **No cohort-level metrics.** The index shows per-case stats but no across-case aggregates (mean steatosis, distribution histograms). Adds naturally once `filemaker_io.py` is wired up so we can join clinical labels.
+- **No URL stability across pipeline reruns.** The case URL is `/case/<case>/<slide>/`. If you rename a case folder, the URL changes. Pathologist notes are keyed off the directory name, so they'll appear "lost" until you rename them too. Don't rename case directories without thinking.
+
+
+# Phase 9: QuPath integration {#sec-qupath}
+
+Phases 7 and 8 give pathologists a way to **review** model output that was already produced by the batch pipeline (`main.py`). Phase 9 closes the loop in the other direction: a pathologist working in **QuPath** as their primary clinical tool can run the segmentation model on a region they're looking at, with the predictions appearing back in QuPath as classified, editable annotations.
+
+This is the workflow most clinical-pathology AI deployments converge on, because QuPath is already the standard digital pathology workspace. The cohort viewer (Phase 8) is for retrospective batch review; the QuPath integration is for interactive ad-hoc questions ("model, what do you make of this region?").
+
+## What you get
+
+- **Region-scoped inference** — pathologist draws a rectangle / polygon / wand shape, selects it, runs a single Groovy script. The model runs on **just that region**, not the whole slide. ~3 seconds for a 2048×2048 rectangle on GPU; ~16 seconds for a 4705×6303 wand-drawn shape (most of the time is openslide reads).
+- **Wand-shape clipping** — for non-rectangular annotations (wand tool, polygon, freehand), predictions appear **only inside the actual shape**, not in the bounding-box areas the user didn't draw. Patches entirely outside the shape are skipped before inference (verified in production: a wand shape covering 36% of its bounding box skipped 66 patches without inference and produced 564 valid polygons clipped to the shape).
+- **Predictions as proper QuPath annotations** — each connected component is one polygon, classified by hepatocyte category (`Balloon dystrophy`, `Mesenchymal`, `Non-nuclear`, `Normal`, `Steatosis`), colored to match `main.py`. They're clickable, deletable, measurable like any QuPath annotation.
+- **Per-class counts as measurements on the parent ROI** — after the script finishes, each parent annotation has `Hepatocyte: balloon_dystrophy`, `Hepatocyte: steatosis`, etc. measurements visible in the Annotations table.
+- **Self-intersecting polygon recovery** — when the segmentation produces a thin sliver that vectorizes as a self-intersecting bowtie, shapely's `make_valid` automatically splits it into multiple valid sub-polygons. Each becomes its own QuPath annotation rather than crashing the import.
+- **Small annotations skipped cleanly** — annotations smaller than one model patch (`MIN_ROI_SIZE = 512` px in either dimension) are skipped with a clear log message. Both Groovy (pre-filter, saves a process spawn) and Python (safety net) enforce this.
+- **One new dependency** — `shapely` (for polygon validity / `make_valid`). Added to `requirements.txt`. Everything else uses the existing `openslide-python`, `torch`, `numpy`, `opencv-python-headless`, `albumentations`, `Pillow`.
+- **Independent of the batch pipeline** — the Python entry point doesn't import from `end2end.py` or `segmentation/pipeline.py`, so it can evolve independently. It loads the same TorchScript checkpoint and uses the same preprocessing and postprocessing logic so its predictions agree with the batch pipeline pixel-for-pixel.
+
+## File layout
+
+```
+K:\hepatocyte-app\qupath\
+├── hepatocyte_qupath_inference.py    # Python entry point (per-region inference). Reads request JSON, writes GeoJSON.
+├── hepatocyte_segment.groovy         # QuPath script (per-region inference). Runs the Python script via ProcessBuilder.
+├── add_images_to_project.groovy      # QuPath script (project setup). Bulk-imports SVS files into the project.
+├── set_all_images_as_HE.groovy       # QuPath script (project setup). Sets every image to brightfield H&E.
+├── PROJECT_SETUP.md                  # One-time project creation walkthrough + day-to-day add-a-new-slide loop
+├── README.md                         # Per-folder reference for everything in this directory
+├── test_request.json                 # Smoke-test fixture (a single ROI from ANON902ITK1MA)
+└── test_result.geojson               # Smoke-test output (130 polygons across 5 classes)
+```
+
+The QuPath project itself lives **outside** the source repo at `K:\hepatocyte-app-qupath\` so QuPath's per-image data files (annotations, thumbnails, .qpdata) don't get committed to git.
+
+## Step 9.0: Set up the QuPath project (one-time per machine)
+
+Before the per-region inference (Step 9.1+) makes sense, you need a QuPath project that contains your slides. Skip this section if `K:\hepatocyte-app-qupath\project.qpproj` already exists and is populated with your current slide set.
+
+The detailed walkthrough is in `qupath/PROJECT_SETUP.md`. The condensed version:
+
+1. **Launch QuPath**, then `File → Project → Create project`. Pick `K:\hepatocyte-app-qupath\` (create the empty folder first if it doesn't exist).
+2. **Open the script editor**: `Automate → Script editor`.
+3. **Run `qupath/add_images_to_project.groovy`**: `File → Open` in the script editor, pick the script, click ▶️. It recursively finds every `.svs` under `K:\liver-tru-cut-medical\extractedData\` and adds the new ones to the project. Idempotent — re-run after extracting a new zip, only the new slides are added.
+4. **Run `qupath/set_all_images_as_HE.groovy`**: same way. Sets every image's metadata to brightfield H&E. Also idempotent.
+
+::: {.callout-note}
+## After this step
+The project contains all your slides classified as H&E. They're ready to be opened, annotated, and used as the input for the per-region inference flow described in Step 9.1+ below. Re-running `add_images_to_project.groovy` after extracting a new zip and `set_all_images_as_HE.groovy` after that is a 4-click "import the new slide" loop — no editing required.
+:::
+
+::: {.callout-tip}
+## Day-to-day add-a-new-slide loop
+Once the project exists, the workflow for processing a new slide end-to-end is:
+
+1. Drop the new zip into `K:\liver-tru-cut-medical\rawData\`
+2. `Expand-Archive K:\liver-tru-cut-medical\rawData\<CASE>.zip -DestinationPath K:\liver-tru-cut-medical\extractedData\<CASE>` in PowerShell
+3. In QuPath: run `add_images_to_project.groovy`, then `set_all_images_as_HE.groovy` (both skip what's already there)
+4. In a terminal: `venv\Scripts\python.exe main.py` to run the segmentation pipeline (auto-discovers, only processes the new slide)
+5. The cohort viewer at <http://127.0.0.1:8000/> picks up the new case automatically on next page reload — no server restart
+
+The QuPath project is now in sync with both the cohort viewer and the per-region inference workflow.
+:::
+
+## Step 9.1: Verify the Python entry point (no QuPath required)
+
+Before touching QuPath at all, smoke-test the Python entry point standalone. The repo ships a pre-built `qupath/test_request.json` pointing at a tissue-rich 2048×2048 ROI of `ANON902ITK1MA_1_1.svs`:
+
+```{.bash}
+cd K:\hepatocyte-app
+venv\Scripts\python.exe qupath\hepatocyte_qupath_inference.py qupath\test_request.json qupath\test_result.geojson
+```
+
+Expected output (timings on GPU):
+
+```
+slide:      K:\liver-tru-cut-medical\extractedData\ANON902ITK1MA\ANON902ITK1MA_1_1.svs
+model:      K:\hepatocyte-app\weights\baseline-1-jit.pth
+rois:       1
+patch_size: 512
+device:     cuda
+model loaded in ~1s
+slide dims: 93623 x 42387 px
+  roi rich-roi: (89088,3072) 2048x2048
+    patches: 9 processed, 7 skipped (low variance)
+    inference + vectorize: ~3s, 130 polygon(s)
+      balloon_dystrophy: 12
+      mesenchymal_cells: 6
+      non_nuclear: 55
+      relatively_normal: 48
+      steatosis: 9
+wrote 130 feature(s) to qupath\test_result.geojson
+```
+
+If this works, you have a valid GeoJSON ready for QuPath import. If anything fails, fix it here before involving QuPath — the Python side has clear stderr messages, the Groovy side does not.
+
+## Step 9.2: Run from QuPath
+
+1. **Open the slide in QuPath**. The script auto-discovers the SVS path from QuPath's `ImageServer` URI, so just opening `K:\liver-tru-cut-medical\extractedData\<case>\<slide>.svs` is enough.
+2. **Draw a Rectangle or Polygon annotation** around the region you want the model to analyze. Use the toolbar tools at the top of the QuPath window.
+3. **Select the annotation** so it's highlighted in the Annotations table.
+4. **Open the script editor**: `Automate → Script editor` (or `` Ctrl + ` ``).
+5. **Open the Groovy script**: `File → Open` → select `K:\hepatocyte-app\qupath\hepatocyte_segment.groovy`.
+6. **Click Run** (▶️).
+7. **Watch the log panel** at the bottom of the script editor. The script prints which Python script it's invoking and streams Python's stdout in real time, so you see per-ROI progress (`patches: N processed, M skipped`, `inference + vectorize: …s, K polygon(s)`).
+8. **When it finishes**, the predicted polygons appear inside each ROI you selected, classified by hepatocyte category. Per-class counts are added to the parent ROI's measurements.
+
+## Step 9.3: Configuration
+
+The Groovy script has a CONFIG block at the top with paths and parameters. Edit it once if your install is in a non-default location:
+
+```{.groovy}
+def REPO         = "K:/hepatocyte-app"
+def PYTHON_EXE   = "${REPO}/venv/Scripts/python.exe"
+def PY_SCRIPT    = "${REPO}/qupath/hepatocyte_qupath_inference.py"
+def MODEL_PATH   = "${REPO}/weights/baseline-1-jit.pth"
+def PATCH_SIZE   = 512
+def MIN_AREA_PX  = 15           // drop polygons smaller than this many slide pixels²
+def DEVICE       = "auto"       // "auto" | "cuda" | "cpu"
+def KEEP_TEMP_FILES = false     // set true to inspect request.json / result.geojson after a run
+```
+
+`KEEP_TEMP_FILES = true` is useful for debugging — the request JSON and result GeoJSON are written to the system temp directory and normally deleted after import; setting this to true keeps them around.
+
+## How the round-trip works
+
+```
+┌─ QuPath ──────────────────────────────────────────────────────────────────┐
+│                                                                            │
+│  1. User selects N annotation(s)                                           │
+│  2. hepatocyte_segment.groovy:                                             │
+│     a. Resolves slide path from ImageServer URI                            │
+│     b. For each annotation: extract (id, x, y, w, h) in slide pixel coords │
+│     c. Writes request.json to %TEMP%                                       │
+│     d. ProcessBuilder venv\python.exe qupath\hepatocyte_qupath_inference.py│
+│                       request.json result.geojson                          │
+│     e. Streams Python stdout to the QuPath log panel                       │
+│     f. Waits for exit                                                      │
+│     g. PathIO.readObjectsFromGeoJSON(result.geojson) → addObjects()        │
+│     h. Adds per-class count measurements to each parent annotation         │
+│     i. Cleans up temp files                                                │
+└────────────────────────────┬───────────────────────────────────────────────┘
+                             │ filesystem (JSON in, GeoJSON out)
+┌────────────────────────────▼───────────────────────────────────────────────┐
+│ hepatocyte_qupath_inference.py                                             │
+│                                                                            │
+│  - Loads TorchScript model on CUDA (or CPU if no GPU)                      │
+│  - Opens slide via openslide                                               │
+│  - For each ROI:                                                           │
+│      * Iterate 512×512 patches at level 0, stride 512                      │
+│      * Skip patches with std() < 10 (glass detector, matches main.py)      │
+│      * For each tissue patch: preprocess (grayscale), forward pass, argmax │
+│      * Stitch patch masks into a single ROI-sized class mask               │
+│      * cv2.findContours per non-bg class (RETR_EXTERNAL + TC89_KCOS)       │
+│      * Filter components below MIN_AREA_PX                                 │
+│      * Translate polygon coords from ROI-local to slide level-0            │
+│      * Build GeoJSON Feature with classification + parent_roi_id           │
+│  - Write FeatureCollection to result.geojson with per-ROI counts in        │
+│    metadata.counts_per_roi                                                 │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Architecture decisions
+
+| Decision | Rationale |
+|---|---|
+| **`ProcessBuilder` + filesystem JSON**, not HTTP / shared memory | Same pattern as all four reference projects (kaiko-qupath, GrandQC-QuPath, spider-qupath, PinkKidney). Easy to debug (you can inspect the request and result files manually with `KEEP_TEMP_FILES = true`), no backend to start, no port collision. |
+| **Standalone Python script**, no imports from `end2end.py` or `segmentation/pipeline.py` | The QuPath workflow has a fundamentally different lifecycle than the batch pipeline (per-ROI vs whole-slide, called from outside vs called from inside Python). Coupling them would force every QuPath run to instantiate `End2EndPipeline` and its assemblers and morphometry stack — wasteful and brittle. The script is ~480 lines of pure inference code. |
+| **Class metadata duplicated** between this script, `main.py`, the cohort backend, and `viewer/server.py` | Yes, this is duplication. The single source of truth (`main.py:41-56`) is small enough that the small risk of drift is preferable to introducing a shared module that couples four entry points. If we add a sixth class or change a color, update all four constant blocks in lockstep. |
+| **`openslide.read_region()` directly**, not `openslide.deepzoom.DeepZoomGenerator` | We need to read patches at level 0 starting from arbitrary slide pixel coordinates, which is exactly what `read_region()` is for. `DeepZoomGenerator` is the right abstraction for tile servers, not for ROI-scoped inference. |
+| **`cv2.findContours(RETR_EXTERNAL, CHAIN_APPROX_SIMPLE)` + shapely cleaning** | `RETR_EXTERNAL` returns one contour per connected component (no nested holes), which matches the "one annotation per cell" UX. `CHAIN_APPROX_SIMPLE` only emits corner points of straight edges, which is more JTS-friendly than `CHAIN_APPROX_TC89_KCOS` (the latter produces sub-pixel-resolved points that collide when rounded to int). The shapely pipeline (`approxPolyDP` → int round + dedup → `Polygon.is_valid` check → `make_valid` for self-intersecting shapes) guarantees every emitted polygon survives QuPath's JTS PrecisionReducer. |
+| **`shapely` is a runtime dependency** | Added because pure-Python self-intersection detection is fragile. shapely's `make_valid` reliably splits self-intersecting bowtie contours into multiple valid sub-polygons (which we emit as separate features). Lightweight, mature, ~2 MB install. |
+| **Shape clipping via WKT** (Option A from earlier discussion) | The Groovy script extracts the actual annotation shape via `roi.getGeometry()` and serializes to Well-Known Text via `org.locationtech.jts.io.WKTWriter`. Python parses with `shapely.wkt.loads`, rasterizes the shape into a binary mask in ROI-local coordinates via `cv2.fillPoly`, and uses the mask to (a) skip patches entirely outside the shape (saves inference cost) and (b) zero-out class predictions outside the shape before vectorization. WKT was chosen over GeoJSON because it's a single-line string easy to embed in JSON without nested escaping, and both JTS and shapely support it natively. Verified end-to-end with a wand-drawn shape that covered 36% of its bounding box — 66 patches were skipped without inference, polygons appeared only inside the shape. |
+| **`min_roi_size` filter** (default = `PATCH_SIZE` = 512) | Annotations smaller than one model patch can't produce useful output (the model would see mostly padding). Both Groovy (pre-filter) and Python (safety net) skip them with a clear log message. Configurable via the Groovy CONFIG block. |
+| **Polygon filtering at `MIN_AREA_PX = 15`** | Below ~15 px² (a 4×4 region) the polygon is almost certainly noise. Applied both before and after shape vectorization. Configurable via the Groovy CONFIG block. |
+| **Per-ROI parent ID stored in feature properties** | When multiple ROIs are selected, the polygons can be traced back to which parent annotation generated them. The Groovy side uses this to attribute count measurements correctly. |
+| **No model retraining, no active-learning loop** | Inference only. The model is fixed; the pathologist can edit / delete polygons but the edits don't feed back into training. Active learning is a separate task. |
+| **Robust slide-path resolver** for the QuPath URI | QuPath wraps slide URIs in different ways depending on the image server backend (`BioFormatsImageServer`, `OpenslideImageServer`, etc.). The resolver tries `getURIs()` first, falls back to regex-parsing `server.getPath()`, handles percent-encoding, and degrades gracefully to an error message if the URI doesn't look like a local file. |
+| **Temp files in `<qupath_project>/tmp/`**, not `%TEMP%` | Project-local temp files are easy to inspect when `KEEP_TEMP_FILES = true` and don't depend on Windows `%TEMP%` quotas. Falls back to system temp if the project doesn't expose a path. |
+
+## Testing without QuPath
+
+The Python entry point can be exercised standalone for development and CI. The only thing it needs is a slide and a request JSON pointing at it. See `qupath/test_request.json` for an example. The smoke test in Step 9.1 exercises the full pipeline end-to-end (model load, ROI iteration, vectorization, GeoJSON output) without ever touching QuPath. Use this when iterating on the inference code; only test the Groovy side after the Python side is solid.
+
+## Pitfalls (the bug chain we hit so you don't have to)
+
+The script shipped with **six bugs** I had to fix iteratively before the round-trip worked end-to-end. Documenting them here so a future change doesn't reintroduce the same problems. Most are at the Groovy ↔ Python boundary, where Groovy's `GString` class and QuPath's bundled Groovy distribution interact in non-obvious ways.
+
+::: {.callout-important}
+## Pitfall 1 — Slashy regex literals can't contain forward slashes
+A Groovy slashy-string regex like `/file:[/]+(.+?\.svs)$/` is interpreted as `/file:[` then a closing `/`, then garbage. The lexer doesn't know about character classes — it just looks for matching slashes.
+
+**Fix**: use `~"file:/+(.+?\\.svs)\$"` (Java string + `~` operator). Backslashes need doubling, `$` needs `\$` to suppress GString interpolation. The current `resolveSlidePath()` uses this pattern.
+:::
+
+::: {.callout-important}
+## Pitfall 2 — `groovy.json.*` is not on QuPath's classpath
+Standard Groovy ships `groovy.json.JsonBuilder` and `JsonSlurper`. QuPath's bundled Groovy distribution does **not**. `import groovy.json.JsonBuilder` triggers `unable to resolve class`.
+
+**Fix**: use QuPath's bundled Gson. Import `qupath.lib.io.GsonTools` (for serialization via `GsonTools.getInstance(true).toJson(...)`) and `com.google.gson.JsonParser` (for parsing). Same pattern PinkKidney's `classify_annotation.groovy` uses.
+:::
+
+::: {.callout-important}
+## Pitfall 3 — Don't let `GString` instances escape the script
+`"${REPO}/foo"` is a `GStringImpl`, not a `java.lang.String`. This breaks in three places:
+
+1. `ProcessBuilder(List<GString>)` — can't cast `Object[]` to `String[]`. Symptom: `arraycopy: element type mismatch`.
+2. **Gson serialization** — Gson reflects on the GString's internal fields (`strings`, `values`) and writes a JSON object instead of a string. Symptom in Python: `argument should be a str ... not 'dict'`.
+3. **`MeasurementsMap.put(key, value)`** — requires `String` keys. Symptom: `GStringImpl cannot be cast to class java.lang.String`.
+
+**Fix**: in the CONFIG block, use plain string concatenation (`REPO + "/foo"`) instead of template literals. For dynamic strings used as map keys, force `.toString()` explicitly: `("Hepatocyte: " + className).toString()`.
+:::
+
+::: {.callout-important}
+## Pitfall 4 — JTS `PrecisionReducer` rejects self-intersecting polygons
+QuPath's `PathIO.readObjectsFromGeoJSON` routes through JTS's `GeometryPrecisionReducer`, which rounds coordinates to integer-pixel precision. If a polygon is self-intersecting after rounding (typically a thin "bowtie" shape from a sliver of pixels in the predict mask), the reducer throws `Reduction failed, possible invalid input` and the **entire batch** of polygons fails to import.
+
+**Fix**: clean every polygon in Python via shapely before writing GeoJSON. The pipeline in `_contour_to_clean_rings()` is:
+```
+cv2.approxPolyDP(epsilon=0.75)  # merge near-collinear points
+  → round to int + dedupe consecutive duplicates
+  → shapely.Polygon.is_valid check
+  → if invalid: shapely.validation.make_valid() (splits bowties into MultiPolygon)
+  → emit one ring per valid sub-polygon, drop those below MIN_AREA_PX
+```
+A wand-drawn ROI in production triggered this twice (`split 2 self-intersecting`) — the cleaning kept 564 polygons valid where the previous version would have crashed on the first bowtie.
+:::
+
+::: {.callout-important}
+## Pitfall 5 — slide path resolution
+QuPath supports many image servers (BioFormats, Openslide, OMERO, etc.) and the URI you get from `server.getURIs()` looks different for each. The resolver in `hepatocyte_segment.groovy` handles `file:`, `BioFormatsImageServer:file:`, and `OpenslideImageServer:file:` URI schemes. **If you opened the slide via a network or remote backend** (OMERO, S3, http URL), the resolver returns `null` and the script aborts with a clear error. Workaround: re-add the image as a local file.
+:::
+
+::: {.callout-important}
+## Pitfall 6 — ROI in slide coords vs viewer coords
+QuPath's annotation `getBounds*()` methods return coordinates in **slide pixel space at level 0** (the same as `openslide.read_region()` expects). They are NOT viewer pixel coordinates. The script casts them to int and clips to slide bounds inside the Python entry point, but if you ever change the rounding/clipping logic, double-check that the resulting polygons land on the correct cells.
+:::
+
+::: {.callout-tip}
+## Pitfall 7 — wrong python interpreter
+On a Windows box with both miniconda and the project venv on `PATH`, `python` may resolve to miniconda's interpreter, which doesn't have the project's pinned dependencies. The Groovy `CONFIG` block hardcodes the absolute path to `K:\hepatocyte-app\venv\Scripts\python.exe` for exactly this reason. If the script fails with import errors at startup, double-check that `PYTHON_EXE` points to the venv binary, not the system python.
+:::
+
+::: {.callout-tip}
+## Pitfall 8 — temp files in `%TEMP%` are hard to find
+The original version wrote request/result files to `System.getProperty("java.io.tmpdir")`, which on Windows is `C:\Users\<user>\AppData\Local\Temp\` — buried, hard to find, and at the mercy of system cleanup. The current version writes them next to the QuPath project at `K:\hepatocyte-app-qupath\tmp\` so they're easy to inspect (especially with `KEEP_TEMP_FILES = true`) and don't depend on Windows temp quotas. Falls back to system temp if `QP.getProject()` doesn't expose a path.
+:::
+
+## What this phase does NOT do (yet)
+
+- **No active learning / retraining**. The pathologist can edit predicted polygons in QuPath but the edits don't feed back into model training.
+- **No batch mode across multiple slides**. The script runs on the currently-open slide only. To process several slides, switch images in QuPath and re-run; or use `python main.py` for true batch processing (Phase 3).
+- **No multi-class filtering at inference time**. The script always returns all five hepatocyte classes. To get "only steatosis polygons", filter the result in QuPath after import (right-click → Select annotations → Filter by class).
+- **No saved configuration per slide**. The CONFIG block is a one-time setup. Per-slide overrides (e.g. different `MIN_AREA_PX` per case) are out of scope; edit the script for now.
+- **No QuPath extension / installable .jar**. Users open the Groovy file via `File → Open` in the script editor. A proper QuPath extension with a menu item would be a future improvement; the script-based approach matches all four reference projects we surveyed.
+- **No error reporting in QuPath UI**. Errors are printed to the script editor's log panel, not raised as a dialog. If the script silently does nothing, check the log.
+- **No support for non-file image servers**. If you opened the slide via a remote backend (OMERO, S3, http URL), the slide-path resolver returns null and the script aborts. Re-add as a local file. See Pitfall 5.
+
+
+# Troubleshooting
+
+## `pip install -r requirements.txt` fails with `ResolutionImpossible`
+
+You probably have an outdated `requirements.txt` that still pins `patchify`. `patchify` was removed because it is unused and its `numpy<2` constraint collides with the pinned `numpy~=2.2.6`. Pull the latest `requirements.txt` from the repo.
+
+## `main.py` can't find the model
+
+Make sure the checkpoint is at `K:\hepatocyte-app\weights\baseline-1-jit.pth`. The filename matches `main.py:37`. If the file is elsewhere, either move it or edit `model_path` in `main.py`.
+
+## Pipeline crashes at Stage 3 with `FileExistsError: morphometry`
+
+Fixed in current `end2end.py`: both `os.mkdir(self.output_root)` (line 125) and `os.mkdir(morphometry_dir)` (line 181) were changed to `os.makedirs(..., exist_ok=True)`. Re-runs against existing output directories now work. If you pull an older version, you'll see `FileExistsError` or `[WinError 3] The system cannot find the path specified` (the latter when the parent chain doesn't exist either) — apply the same fix.
+
+## `.tiff` file is not recognized
+
+`end2end.py:74-89` matches `.tif` but not `.tiff`. Rename the file to `.tif` or patch the dispatch. The underlying `WholeSlideImageIterator` handles both.
+
+## `WSISegmentationPipeline` runs on CPU even though I have a GPU
+
+The pipeline's auto-detect was originally broken: `WSISegmentationPipeline.__init__` had `device='cpu'` as the default, and the code `self.device = device or (...)` only fell through to auto-detect when `device` was falsy — which `'cpu'` is not. The default has been changed to `device=None` so auto-detect actually runs. If you pull an older version of `segmentation/pipeline.py` and the pipeline runs on CPU despite a working CUDA install, this is the cause.
+
+Verify CUDA first:
+
+```{.bash}
+venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
+```
+
+Note: `requirements.txt` does not pin a CUDA-enabled torch wheel — `pip install -r requirements.txt` installs the **CPU-only** torch from PyPI by default. To get GPU acceleration:
+
+```{.bash}
+venv\Scripts\python.exe -m pip uninstall -y torch
+venv\Scripts\python.exe -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cu126
+```
+
+Match the `cu126` to your driver's CUDA version (`nvidia-smi` shows it; CUDA is forward-compatible so `cu126` works on driver CUDA 12.7+).
+
+## Viewer build is slow / runs forever
+
+Two common causes:
+
+1. **Single-threaded run**. The build script defaults to `cpu_count - 1` workers but can be forced lower. Make sure you didn't pass `--workers 1`. Default for a 20-core box is 19 workers.
+2. **Background build was run with the wrong python**. If `python` resolves to the system / miniconda Python instead of the project venv, the run will pick up a different `openslide-python` (or none) and either crash or run unaccelerated. Always invoke as `venv\Scripts\python.exe viewer\build_viewer.py …`, not bare `python …`.
+
+Source DZI generation reads from level 0 of the SVS for the high DZI levels (16-17), which is intrinsically slow on openslide. If you need substantially faster DZI generation, install `pyvips` (out-of-tree) and use `vips dzsave` directly — see Phase 7 architecture notes for why `pyvips` was deliberately not added to `requirements.txt`.
+
+## Viewer shows black tiles or 404s in the browser network tab
+
+**Two distinct causes — check both:**
+
+1. **Sparse skipping (expected, by design).** The build script deliberately skips DZI tiles that fall outside the tissue region (see @sec-sparse-skip). Most of a tru-cut biopsy slide is empty glass; ~40% of source tiles and ~95% of visual tiles are skipped to save build time and disk. The 404s for *those* tiles are correct — OSD just doesn't render anything where there's no tile. If you actually need the full slide rendered, see "Step 7.2".
+
+2. **Tile filename extension mismatch (a real bug to check).** OSD constructs tile URLs as `<basename>_files/<level>/<col>_<row>.<format>` using the literal `Format` string from the DZI XML. If the DZI XML says `Format="jpeg"` but the files on disk are `.jpg`, **every single tile 404s** and the viewport renders solid black. Verify with:
+
+   ```{.bash}
+   ls source_files/17/ | head -3   # should end in .jpeg, not .jpg
+   ls visual_files/17/ | head -3   # should end in .png
+   curl -sS http://127.0.0.1:8000/source.dzi | grep Format
+   curl -sS http://127.0.0.1:8000/visual.dzi | grep Format
+   ```
+
+   If extension and Format don't match, either bulk-rename the existing files (`for f in source_files/*/*.jpg; do mv "$f" "${f%.jpg}.jpeg"; done`) or rebuild with the corrected `build_viewer.py`.
+
+## Viewer shows the slide off-center, in the wrong half of the viewport, or "all black" with sidebar populated
+
+This is the OpenSeadragon multi-image layout pitfall (see Pitfall 2 in Phase 7 architecture notes). If `viewer.js` passes `tileSources: ['source.dzi', 'visual.dzi']` (an array of bare strings), OSD lays them out **side-by-side** in the world, not overlapping. The viewport ends up centered between the two layers and renders as black. The sidebar still works because that's populated from `manifest.json` independently.
+
+**Fix**: use the wrapper-object form with explicit positioning:
+
+```{.javascript}
+tileSources: [
+  { tileSource: manifest.sources.source, x: 0, y: 0, width: 1, opacity: 1 },
+  { tileSource: manifest.sources.visual, x: 0, y: 0, width: 1, opacity: 0 },
+]
+```
+
+The current `viewer/viewer.js` already does this. Check the file in your output directory matches the source — `build_viewer.py` copies it on every run, so a stale viewer.js usually means you ran a partial build that crashed before the copy step.
+
+## Viewer shows the source slide but the overlay layer is mostly black with sparse colored dots
+
+This means visual.dzi was generated from `assembled/visual/` canvases instead of `patches/predict_patches/`. The assembled canvases are mostly black background (see Pitfall 3 in Phase 7 architecture notes) — they contain real prediction data only in the small patches that passed the segmentation pipeline's tissue filter, surrounded by black. Reading from them as a pyramid source produces black noise at low zoom levels.
+
+**Fix**: rebuild the visual layer with the current `build_viewer.py`:
+
+```{.bash}
+venv\Scripts\python.exe viewer\build_viewer.py "<output_root>" --visual-only
+```
+
+The current build reads from `patches/predict_patches/predict_<x>_<y>.png` directly and produces RGBA PNG tiles with transparency outside tissue regions. The result is a clean overlay that composites correctly over the source layer at every zoom level.
+
+## Browser console: "Request for font 'Cascadia Mono' blocked at visibility level 2"
+
+Firefox's anti-fingerprinting feature blocking specific named fonts. Benign — the keyboard-shortcut keys still render in the OS default monospace via the fallback `monospace` token. Fixed in current `viewer.css` by switching the `font-family` to `ui-monospace, monospace` only (no specific font names). If you see this warning, your `viewer.css` is older — rebuild and copy.
+
+## Browser console: "WebGL context was lost"
+
+OpenSeadragon v5 uses WebGL by default for tile composition. WebGL contexts can be lost when the GPU is heavily used by another process, when the browser tab is backgrounded, or after GPU driver crashes. **OSD recovers automatically** by requesting a new context (and falling back to 2D canvas if WebGL keeps failing). One-time loss messages are benign — if you see the slide rendered, recovery worked.
+
+If WebGL repeatedly fails, force OSD to use canvas instead by adding `drawer: 'canvas'` to the `OpenSeadragon({...})` constructor in `viewer.js`. Slightly slower but no GPU dependency.
+
+## `pyodbc` not found / FileMaker ODBC connection fails
+
+Checklist:
+
+1. `pip install pyodbc` in the active venv.
+2. FileMaker Pro is running with `liver_tru_cut_medical.fmp12` open.
+3. *File → Sharing → Enable ODBC/JDBC Access* is turned on.
+4. The FileMaker ODBC driver is installed (visible in *ODBC Data Sources (64-bit)*).
+5. You are passing the correct `uid`/`pwd`.
+6. Your Python is 64-bit (matching the 64-bit FileMaker ODBC driver).
+
+The `_connect()` helper in `filemaker_io.py` raises a `RuntimeError` with the setup steps if `pyodbc` import fails.
+
+
+# Appendix
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| WSI | Whole slide image — a digital scan of a histology slide, typically gigapixel |
+| SVS | Aperio's pyramidal TIFF variant for WSIs |
+| H&E | Hematoxylin and eosin — the standard histology stain |
+| Patch / tile | A small crop of a WSI (512 × 512 px in this pipeline) |
+| Semantic segmentation | Pixel-wise classification into fixed categories |
+| Instance segmentation | Separating individual object instances, even same-class touching ones |
+| Watershed | Classic image-processing algorithm for splitting touching objects |
+| TorchScript | Serialized PyTorch model format, runnable without original training code |
+| OpenSlide | C library + Python binding for reading pyramidal WSI formats |
+| ODBC | Open Database Connectivity — standard API for querying databases |
+| FileMaker `.fmp12` | FileMaker Pro 12+ database file |
+| Steatosis | Fat accumulation in hepatocytes |
+| Balloon dystrophy | Ballooning degeneration of hepatocytes (steatohepatitis marker) |
+| Morphometry | Quantitative measurement of morphological features |
+| venv | Python virtual environment — isolates a project's packages |
+| Git | Distributed version control system |
+
+## Key file reference
+
+| File | Purpose |
+|---|---|
+| `main.py` | Entry point; auto-discovers SVS files under `extracted/` and runs the pipeline on unprocessed ones. Idempotent. CLI flags: `--list`, `--case`, `--slide`, `--force`. |
+| `end2end.py` | `End2EndPipeline` — orchestrates the three stages |
+| `segmentation/pipeline.py` | Patch-based model inference and patch writing |
+| `image_tools/image_iterators.py` | PNG / SVS / TIF patch iterators |
+| `image_tools/image_assembler.py` | Stitches patches into fixed-size canvases |
+| `image_tools/visualizer.py` | Color-coded segmentation overlays |
+| `morphometry/counter.py` | Watershed instance separation and per-class counting |
+| `morphometry/visualizer.py` | Instance-level visualization (numbered cells) |
+| `morphometry/config.py` | `CellCounterConfig` — Watershed tuning parameters |
+| `utils.py` | `load_model` — TorchScript loader |
+| `filemaker_io.py` | FileMaker database reader (export + ODBC) |
+| `qupath/hepatocyte_qupath_inference.py` | **Phase 9** — Standalone Python entry point for per-region inference. Reads request JSON, runs the model on each ROI, writes a GeoJSON. Called by the Groovy script via ProcessBuilder. |
+| `qupath/hepatocyte_segment.groovy` | **Phase 9** — QuPath script for per-region inference. Reads selected annotations, calls the inference script, imports predictions via `PathIO.readObjectsFromGeoJSON`. |
+| `qupath/add_images_to_project.groovy` | **Phase 9 / Step 9.0** — QuPath script for project setup. Bulk-imports SVS files from `extractedData` into the project. Idempotent. |
+| `qupath/set_all_images_as_HE.groovy` | **Phase 9 / Step 9.0** — QuPath script for project setup. Sets every image to brightfield H&E. Idempotent. |
+| `qupath/PROJECT_SETUP.md` | **Phase 9 / Step 9.0** — One-time project creation walkthrough. |
+| `qupath/test_request.json` | **Phase 9** — Smoke-test fixture (single ROI from ANON902ITK1MA). Used to verify the Python entry point standalone. |
+| `qupath/README.md` | **Phase 9** — install + usage notes for the QuPath integration. |
+| `viewer/server.py` | **Phase 8** — Flask cohort backend. Serves cohort index, per-case viewer, on-demand source/visual DZI tiles, server-side notes. The daily-use viewer entry point. |
+| `viewer/templates/index.html` | Jinja template for the cohort index page |
+| `viewer/build_viewer.py` | **Phase 7** — static-snapshot builder. Pre-generates source.dzi / visual.dzi for one pipeline output dir. Used only when zip-and-email handover of one case is needed. |
+| `viewer/viewer.html` | OpenSeadragon page used by both Phase 7 and Phase 8 |
+| `viewer/viewer.js` | Viewer logic: layer toggle, sidebar render, notes (server with localStorage fallback) |
+| `viewer/viewer.css` | Viewer styling |
+| `requirements.txt` | Pinned Python dependencies |
+| `.gitignore` | Excludes venv, model weights, WSIs, and pipeline outputs |
+| `README.md` | Short public-facing project description |
+| `CLAUDE.md` | Context for Claude Code sessions in this repo |
+| `HEPATOCYTE_APP_GUIDE.qmd` | This document |
+
+## Rendering this guide
+
+If you have Quarto installed (<https://quarto.org>):
+
+```{.bash}
+quarto render HEPATOCYTE_APP_GUIDE.qmd
+```
+
+This produces `HEPATOCYTE_APP_GUIDE.html` with a searchable TOC, embedded assets, and a single-file output suitable for sharing.
+
+
+
+# WIP
+
+
+● Bash(OUT="K:/liver-tru-cut-medical/data/pipeline-outpu
+      t/ANON902ITK1MA/ANON902ITK1MA_1_1"
+      # Find a non-trivial vis (largest file = most
+      cells drawn on it)…)
+  ⎿  6877278 K:/liver-tru-cut-medical/data/hepatocyte-app-pipeline-output/ANON902ITK1MA/ANON902ITK1MA_1_1/morphometry/assembled_src_35_2_vis.png
+     5961593 K:/liver-tru-cut-medical/data/hepatocyte-app-pipeline-output/ANON902ITK1MA/ANON902ITK1MA_1_1/morphometry/assembled_src_28_7_vis.png
+     5907226 K:/liver-tru-cut-medical/data/hepatocyte-app-pipeline-output/ANON902ITK1MA/ANON902ITK1MA_1_1/morphometry/assembled_src_34_9_vis.png
+     … +2 lines (ctrl+o to expand)
+
+  Read 1 file (ctrl+o to expand)
+
+● Excellent — the visualization shows a real liver
+   tru-cut biopsy with the model's color-coded
+  predictions: blue = relatively normal
+  hepatocytes, yellow = non-nuclear, purple =
+  steatosis (the large round fat droplets are
+  clearly visible), red = balloon dystrophy.
+  There's a fibrous septum running diagonally. The
+   output looks anatomically plausible.
+
+● Pipeline run summary
+
+  ┌──────────────────────────────────┬───────────────────────────────────────────────────────────────────────────┐
+  │              Metric              │                                   Value                                   │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Slide                            │ ANON902ITK1MA_1_1.svs, 93,623 × 42,387 px (3.97 Gpx, 40× scan, MPP 0.253) │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Total patches iterated           │ 15,189                                                                    │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Patches passed to model (tissue) │ 1,565 (≈10% — rest were glass, skipped)                                   │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Assembled canvases               │ 362 (one set each: source / predict / visual)                             │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Segmentation runtime             │ 45:02 (RTX A4000, batch_size=1)                                           │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┤
+  │ Output size                      │ 1.8 GB                                                                    │
+  └──────────────────────────────────┴───────────────────────────────────────────────────────────────────────────┘
+
+
+  Morphometry counts (whole slide):
+
+  ┌───────────────────┬────────┐
+  │       Class       │ Cells  │
+  ├───────────────────┼────────┤
+  │ relatively_normal │  5,738 │
+  ├───────────────────┼────────┤
+  │ non_nuclear       │  5,066 │
+  ├───────────────────┼────────┤
+  │ balloon_dystrophy │    606 │
+  ├───────────────────┼────────┤
+  │ steatosis         │    424 │
+  ├───────────────────┼────────┤
+  │ mesenchymal_cells │    268 │
+  ├───────────────────┼────────┤
+  │ Total             │ 12,102 │
+  └───────────────────┴────────┘
+
+  Steatosis ~6% and balloon_dystrophy ~9% of hepatocyte-class regions — first-pass numbers, consistent with mild-moderate steatohepatitis. Pathologist QC needed before reporting any of this clinically.
+
+
+
+
+## Interface
+
+
+Each canvas is exactly 2500×2500 RGB JPEG, the grid is 38 cols × 17 rows = 646 cells (361 populated, 56% fill), and the
+  canvas filename pattern is assembled_{src|vis}_{col}_{row}.jpeg. The full slide rendered at canvas resolution is 95,000 × 42,500 px —
+  slightly larger than the true 93,623 × 42,387 because the assembler rounds up. That's fine; OpenSeadragon will treat it as a 95,000 ×
+  42,500 image and the right edges of the right-most/bottom-most canvases just have black padding.                                          
+  Now the design.                                                                                                                        
+                                                                                                                                         
+  ---
+  Pathologist viewer — proposed plan
+
+  Scope confirmation first
+
+  Quick sanity check before I commit to a design: this viewer is a separate, additive piece from the QuPath integration we discussed     
+  earlier. It lets pathologists assess what the model already produced from assembled/ and morphometry/, with no QuPath dependency.      
+  Right? If the answer is "yes, build the viewer instead" or "yes, build the viewer first and we'll come back to QuPath later" — both    
+  work and the viewer plan below is independent of either choice.
+
+  What the user gets
+
+  A self-contained local web viewer they open in any browser. Two files (one HTML + one CSS) plus a small Python build step that prepares
+   per-output-directory metadata. No backend, no install beyond what's already in requirements.txt. Pan and zoom over the whole slide as 
+  if it were a real WSI, toggle source vs prediction overlay, and read counts in a sidebar. Everything runs from a python -m http.server 
+  one-liner inside the output directory.
+
+  Architecture
+
+  ┌─ Pipeline output (already exists) ──────────────────────────────────┐
+  │ K:\…\ANON902ITK1MA_1_1\                                              │
+  │ ├── assembled\source\assembled_src_{col}_{row}.jpeg   (361 × 2500²)  │
+  │ ├── assembled\visual\assembled_vis_{col}_{row}.jpeg   (361 × 2500²)  │
+  │ ├── assembled\predict\assembled_predict_{col}_{row}.jpeg             │
+  │ └── morphometry\morphometry_report.xlsx                              │
+  └─────────────────────────────┬────────────────────────────────────────┘
+                                │
+                  ┌─────────────▼─────────────┐
+                  │ build_viewer.py           │   Run once per output dir.
+                  │ - scans canvas grid       │   ~30 sec on this slide.
+                  │ - renders 2 thumbnails    │
+                  │   (source + visual)       │
+                  │ - reads xlsx counts       │
+                  │ - writes manifest.json    │
+                  │ - copies viewer.html etc. │
+                  └─────────────┬─────────────┘
+                                │
+                  ┌─────────────▼─────────────┐
+                  │ python -m http.server     │   ~1 sec to start.
+                  │  (in the output dir)      │
+                  └─────────────┬─────────────┘
+                                │
+                  ┌─────────────▼─────────────┐
+                  │ http://localhost:8000/    │   Open in any browser.
+                  │      viewer.html          │
+                  └───────────────────────────┘
+
+  Tile pyramid strategy
+
+  The naive "OpenSeadragon CustomTileSource pointing at the 2500² canvases" works at full zoom but breaks at zoom-out (the browser would 
+  try to fetch all 361 tiles to fill the viewport). The cleanest solution that doesn't require generating a full Deep Zoom pyramid:      
+
+  - Two-level CustomTileSource:
+    - Level 0 (overview): one 3000×1350 px JPEG (source_overview.jpg / visual_overview.jpg) generated by build_viewer.py. Stitches       
+  downsampled versions of all 361 canvases. ~500 KB each.
+    - Level 1 (native): the existing 2500² canvases on the 38×17 grid. Sparse — getTileUrl(1, col, row) returns the existing JPEG path;  
+  tileExists(1, col, row) returns false for the 285 empty cells so OpenSeadragon never requests them.
+
+  OpenSeadragon zooms smoothly between the two via interpolation. The transition isn't as silky as a full DZI pyramid but it's well      
+  within "good enough for assessment" — and it adds zero new disk beyond ~1 MB of thumbnails, zero new dependencies, and 30 seconds of   
+  build time. The 1.8 GB of existing canvases stay in place.
+
+  If smoothness becomes an issue later, swapping to a real DZI pyramid is a drop-in replacement that only changes the build script. I'd  
+  defer it to v2.
+
+  UI layout
+
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │ Hepatocyte Viewer — ANON902ITK1MA_1_1            [ Source | Visual ]    │
+  ├────────────────────────────────────────────────┬─────────────────────────┤
+  │                                                │  SUMMARY                │
+  │                                                │                         │
+  │                                                │  Slide: ANON902ITK1MA   │
+  │                                                │  93,623 × 42,387 px     │
+  │                                                │  MPP 0.253 (40×)        │
+  │           (OpenSeadragon viewer)               │                         │
+  │                                                │  Cells (12,102 total)   │
+  │             pan / zoom / wheel                 │  ─────────────────      │
+  │                                                │  Normal       5,738 ▓▓▓ │
+  │                                                │  Non-nuclear  5,066 ▓▓▓ │
+  │                                                │  Balloon dys.   606 ▓   │
+  │                                                │  Steatosis      424 ▓   │
+  │                                                │  Mesenchymal    268 ▓   │
+  │                                                │                         │
+  │                                                │  Hepatocyte ratios      │
+  │                                                │  ─────────────────      │
+  │                                                │  Steatosis    6.3 %     │
+  │                                                │  Ballooning   8.9 %     │
+  │                                                │                         │
+  │                                                │  Class legend           │
+  │                                                │  ─────────────────      │
+  │                                                │  ■ Balloon dystrophy    │
+  │                                                │  ■ Mesenchymal          │
+  │                                                │  ■ Non-nuclear          │
+  │                                                │  ■ Normal               │
+  │                                                │  ■ Steatosis            │
+  │                                                │                         │
+  │                                                │  Notes                  │
+  │                                                │  ┌───────────────────┐  │
+  │                                                │  │                   │  │
+  │                                                │  │ (saves to local-  │  │
+  │                                                │  │  Storage)         │  │
+  │                                                │  └───────────────────┘  │
+  │                                                │                         │
+  │                            [navigator inset]   │  Keys: 1/2 toggle      │
+  │                                                │        0 fit to view    │
+  └────────────────────────────────────────────────┴─────────────────────────┘
+
+  Interactive features in v1
+
+  ┌──────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────┐   
+  │       Feature        │                                               How it works                                                │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Pan / zoom           │ OpenSeadragon native (mouse drag, wheel, pinch on touch)                                                  │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Source ↔ Visual      │ Top-bar buttons + keyboard 1 / 2. Swaps which TileSource is active.                                       │   
+  │ toggle               │                                                                                                           │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Per-class counts     │ Sidebar table from morphometry_report.xlsx, values + horizontal bars proportional to max                  │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Hepatocyte ratios    │ Computed: steatosis / (normal+steatosis+balloon), balloon / (normal+steatosis+balloon). The clinically    │   
+  │                      │ useful percentages.                                                                                       │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Color legend         │ Five swatches with the same colors as main.py:49-56                                                       │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Navigator inset      │ OpenSeadragon's built-in mini-map showing where you are in the slide                                      │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Pathologist notes    │ Free-text field that saves to localStorage keyed by slide ID. Persists across reloads, stays local, no    │   
+  │                      │ server.                                                                                                   │   
+  ├──────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────┤   
+  │ Keyboard shortcuts   │ 1 source, 2 visual, 0 fit to viewer, + / - zoom, f fullscreen                                             │   
+  └──────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────┘   
+
+  Deferred to v2 (will mention in the README, won't build)
+
+  - Per-class polygon overlays — would let the pathologist toggle "show only steatosis polygons". Requires vectorizing the predict       
+  canvases (the same cv2.findContours work we'd do for QuPath integration). Useful but big-ish; skip for v1.
+  - Click-a-cell-to-see-class — needs the labeled instance arrays from morphometry, not just the rendered visualizations. Possible but   
+  requires re-running morphometry to dump per-cell metadata.
+  - Multi-slide cohort dashboard — once filemaker_io.py is wired to clinical data and we have multiple slides, a cohort-level view (slide
+   list, sortable counts, group comparisons) becomes useful. Out of scope until we have ≥5 processed slides.
+  - Predict-only view with adjustable opacity over source — requires converting the predict canvases from grayscale class indices to     
+  RGBA. Easy, but the existing visual view is already source+overlay, so the opacity slider doesn't add much.
+
+  File layout (proposed additions)
+
+  hepatocyte-app/
+  ├── viewer/                          # NEW directory
+  │   ├── build_viewer.py              # Build step: scans output dir, generates manifest + thumbnails
+  │   ├── viewer.html                  # The viewer page itself
+  │   ├── viewer.css                   # Styling (single file, ~150 lines)
+  │   ├── viewer.js                    # Logic: tile source, sidebar, toggles, notes (~300 lines)
+  │   └── README.md                    # How to build and serve
+  └── HEPATOCYTE_APP_GUIDE.qmd         # New Phase 7: pathologist viewer
+
+  Five files total. OpenSeadragon is loaded from CDN (no install). No new Python dependencies — uses pillow, pandas, openpyxl, all       
+  already installed.
+
+  Open questions before I build
+
+  1. Auto-launch the browser? After build_viewer.py finishes, should it (a) print the URL and instructions, or (b) start python -m       
+  http.server and webbrowser.open() automatically? My recommendation: (b) with a --no-serve flag for users who want to serve from        
+  elsewhere. One command, instant viewer.
+  2. Where does the viewer get installed for each slide? Two options:
+    - (a) Copy viewer.html / viewer.css / viewer.js into each output directory next to manifest.json. Self-contained, portable, you can  
+  zip the output dir and email it.
+    - (b) Keep them in hepatocyte-app/viewer/ and let the build step write only manifest.json into the output dir. The viewer reads the  
+  manifest path from a query string. Less duplication but the output dir isn't standalone.
+
+  My recommendation: (a) — each slide's output is self-contained, which matches the file-per-slide pattern the project already uses.     
+  3. Notes storage scope. localStorage is per-browser-per-domain. If the user opens the same slide on a different machine they lose their
+   notes. Alternative: write notes to notes.json in the output dir via a tiny POST endpoint. But that requires a backend. My
+  recommendation: start with localStorage for v1 (zero infrastructure), and add an "Export notes as JSON" download button so users can   
+  save their notes if they want.
+  4. Should the viewer also display the morphometry instance overlays (morphometry/assembled_src_*_vis.png) as a third view mode? These  
+  have numbered cells. They're per-canvas PNG (not the same JPEGs we're tiling), so it'd be a third TileSource. Adds clutter to the      
+  toggle, but the numbering is genuinely useful for visual QC. My recommendation: yes, include as a third toggle "Numbered" (alongside   
+  "Source" and "Visual"). Costs nothing — files already exist.
+  5. Per-canvas ratios? Right now I show whole-slide totals in the sidebar. Should the sidebar also update with the counts from the      
+  canvas currently centered in the viewport? It would tell the pathologist "the bit you're looking at right now has 12% steatosis". This 
+  requires per-canvas counts, which the current pipeline doesn't store — we'd need to recompute or modify end2end.py:194 to dump
+  per-canvas counts to a JSON. Do-able but more work. My recommendation: skip for v1 (whole-slide counts only), add as v2.
+  6. Clinical scores? The balloon and steatosis percentages I'd compute (against the hepatocyte denominator normal + balloon + steatosis)
+   map to the NAS / SAF semi-quantitative scores. Should I display the raw % only, or also bin them into the standard NAS grades
+  (steatosis 0–3, ballooning 0–2)? Binning has pitfalls — the model wasn't validated against pathologist NAS scores, so showing a NAS    
+  grade might be misread as a clinical recommendation. My recommendation: show raw percentages only, with a "NOT FOR CLINICAL USE"       
+  disclaimer in the header. Pathologists can map to NAS themselves.
+
+  What you'd see at the end
+
+  # build manifest + thumbnails for one slide
+  venv\Scripts\activate
+  python viewer\build_viewer.py "K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\ANON902ITK1MA\ANON902ITK1MA_1_1"
+
+  # auto-opens browser to http://localhost:8000/viewer.html
+  # pan, zoom, toggle, read counts, take notes
+
+  The whole experience is meant to feel like opening the slide in QuPath without actually needing QuPath, ImageScope, or any installer.  
+
+  ---
+  Confirm or adjust the five recommendations above (auto-launch, viewer-in-output-dir, localStorage notes, third "Numbered" view, raw %  
+  no-NAS-binning) and I'll build it. Estimated implementation: ~300 lines of Python in build_viewer.py, ~250 lines of JS in viewer.js,   
+  ~120 lines of CSS, ~80 lines of HTML, plus a Phase 7 in the .qmd and a short README. I'll test it end-to-end on the ANON902ITK1MA_1_1  
+  output we just produced.
+
+
+
+## revised
+
+● Confirmed. The example is a textbook standard Microsoft DZI — HE.dzi XML metadata +
+  HE_files/{level}/{col}_{row}.jpg directory tree, 254 px tiles, 1 px overlap, JPEG, served as static files
+   from GitHub raw, and OpenSeadragon initialized with the literal default tileSources: { Image: { Url: 
+  './HE_files/', ... } }. No custom tile source, no JS hacks, ~80k×42k pixel slide working perfectly from a   static host.
+                                                                                                           
+  What I got wrong
+
+  You're right to push back. My claim was wrong on two levels:
+
+  1. OpenSeadragon does not "break at zoom-out" when given a properly multi-level pyramid. It uses the
+  level whose pixel resolution best matches the current viewport. At full zoom-out it picks one of the     
+  smallest levels — typically a single 254-pixel tile that contains the whole slide downsampled — not the  
+  native level. It never tries to load 361 native tiles to fill a zoomed-out screen. The "break" I imagined
+   only happens if you give it a single-level tile source. With a real pyramid, that's a non-issue.        
+  2. My "two-level hack" was the wrong fix to a non-problem. The standard answer for displaying tiled WSI  
+  in OpenSeadragon is "generate a real Deep Zoom pyramid". That's exactly what your example does, and it's 
+  what I should have proposed in the first place. There is no clever shortcut needed — DZI generation is a 
+  one-time build step and a solved problem.
+
+  The right plan is: generate proper DZIs for the assembled canvases, serve them statically, point
+  OpenSeadragon at them. Identical to the lymphocytic-gastritis pattern.
+
+  Revised plan
+
+  What build_viewer.py actually does
+
+  For each output directory (per slide):
+
+  1. Stitch the 361 sparse 2500² canvases into a single virtual image
+     (using pyvips arrayjoin — does NOT materialize 4 Gpx in RAM)
+
+  2. Run vips dzsave on it:
+       source.dzi   + source_files/{level}/{col}_{row}.jpg
+       visual.dzi   + visual_files/{level}/{col}_{row}.jpg
+
+  3. Read morphometry_report.xlsx → write metadata.json
+  4. Copy viewer.html / viewer.js / viewer.css into the output dir
+  5. (Optional) python -m http.server + webbrowser.open
+
+  Two DZIs (source and visual) per slide, one HTML viewer with a Source/Visual toggle. Identical to the    
+  example you linked, just with two layers.
+
+  Why pyvips, not pure PIL
+
+  pyvips.Image.arrayjoin + dzsave is the right tool here. It streams (never holds the full 95000×42500     
+  image in memory), it produces standard DZI in seconds, and it's used by every digital-pathology DZI tool 
+  I know of (Bio-Formats, OpenSlide-Python tools, OMERO, etc.).
+
+  The Windows install is one line in the existing miniconda env:
+
+  conda install -c conda-forge pyvips libvips
+
+  (pip install pyvips works too but requires installing the libvips Windows binaries separately and adding 
+  them to PATH — conda install bundles both.)
+
+  I'll add pyvips to a separate requirements-viewer.txt (not the main requirements.txt) so the core        
+  pipeline stays installable without extra C deps.
+
+  Build pseudocode (what build_viewer.py actually runs)
+
+  import pyvips, os, json, pandas as pd
+
+  OUTPUT_ROOT = sys.argv[1]  # e.g. K:\...\ANON902ITK1MA_1_1
+  TILE_SIZE = 254       # match the lymphocytic-gastritis example
+  OVERLAP = 1           # OSD recommended default
+  JPEG_Q = 85           # quality
+
+  # 1. Discover the canvas grid for one representation
+  def build_dzi(subdir, prefix, out_basename):
+      src = os.path.join(OUTPUT_ROOT, 'assembled', subdir)
+      files = os.listdir(src)
+      pat = re.compile(f'{prefix}_(\\d+)_(\\d+)\\.jpeg', re.I)
+      coords = {(int(m[1]), int(m[2])): f for f in files
+                if (m := pat.match(f))}
+      cols = max(c for c, _ in coords) + 1
+      rows = max(r for _, r in coords) + 1
+
+      # 2. Build a sparse grid of vips images, filling holes with black
+      black = pyvips.Image.black(2500, 2500, bands=3)
+      grid = []
+      for row in range(rows):
+          for col in range(cols):
+              if (col, row) in coords:
+                  grid.append(pyvips.Image.new_from_file(
+                      os.path.join(src, coords[(col, row)]),
+                      access='sequential'))
+              else:
+                  grid.append(black)
+      stitched = pyvips.Image.arrayjoin(grid, across=cols)
+
+      # 3. dzsave — produces out_basename.dzi + out_basename_files/
+      out = os.path.join(OUTPUT_ROOT, 'viewer', out_basename)
+      stitched.dzsave(out, tile_size=TILE_SIZE, overlap=OVERLAP,
+                      suffix=f'.jpg[Q={JPEG_Q}]')
+      return cols * 2500, rows * 2500
+
+  w, h = build_dzi('source', 'assembled_src',    'source')
+         build_dzi('visual', 'assembled_vis',    'visual')
+
+  # 4. Metadata
+  df = pd.read_excel(os.path.join(OUTPUT_ROOT, 'morphometry',
+                                  'morphometry_report.xlsx'))
+  counts = dict(zip(df['class'], df['counts']))
+  manifest = {
+      'slide_id': os.path.basename(OUTPUT_ROOT),
+      'width': w, 'height': h,
+      'counts': counts,
+      'classes': [
+          {'name': 'balloon_dystrophy', 'color': [204,51,51], 'label': 'Balloon dystrophy'},
+          {'name': 'mesenchymal_cells', 'color': [76,178,76], 'label': 'Mesenchymal'},
+          {'name': 'non_nuclear',       'color': [255,229,76], 'label': 'Non-nuclear'},
+          {'name': 'relatively_normal', 'color': [25,127,204], 'label': 'Normal'},
+          {'name': 'steatosis',         'color': [102,25,153], 'label': 'Steatosis'},
+      ],
+      'sources': {'source': 'source.dzi', 'visual': 'visual.dzi'},
+  }
+  json.dump(manifest, open(os.path.join(OUTPUT_ROOT, 'viewer', 'manifest.json'), 'w'))
+
+  That's it for the build. ~80 lines total once arg parsing, error handling, and the optional --serve flag 
+  are added.
+
+  The viewer HTML (mirrors the example you linked)
+
+  <!DOCTYPE html>
+  <html>
+  <head>
+  <meta charset="utf-8">
+  <title>Hepatocyte Viewer</title>
+  <link rel="stylesheet" href="viewer.css">
+  <script
+  src="https://cdn.jsdelivr.net/npm/openseadragon@5.0/build/openseadragon/openseadragon.min.js"></script>  
+  </head>
+  <body>
+  <header>
+    <h1 id="slide-id">…</h1>
+    <div class="toggles">
+      <button data-source="source" class="active">Source</button>
+      <button data-source="visual">Visual overlay</button>
+    </div>
+  </header>
+  <main>
+    <div id="osd"></div>
+    <aside id="sidebar">
+      <!-- counts table, ratios, legend, notes textarea -->
+    </aside>
+  </main>
+  <script src="viewer.js"></script>
+  </body>
+  </html>
+
+  // viewer.js — the OpenSeadragon initialization is now standard
+  fetch('manifest.json').then(r => r.json()).then(manifest => {
+    document.getElementById('slide-id').textContent = manifest.slide_id;
+
+    const viewer = OpenSeadragon({
+      id: 'osd',
+      prefixUrl: 'https://cdn.jsdelivr.net/npm/openseadragon@5.0/build/openseadragon/images/',
+      showNavigator: true,
+      showRotationControl: true,
+      tileSources: [
+        manifest.sources.source,   // path to source.dzi
+        manifest.sources.visual,   // path to visual.dzi
+      ],
+      sequenceMode: false,         // keep both loaded; toggle by opacity
+    });
+
+    viewer.addHandler('open', () => {
+      // start with source visible, visual hidden
+      viewer.world.getItemAt(1).setOpacity(0);
+    });
+
+    document.querySelectorAll('.toggles button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = btn.dataset.source === 'source' ? 0 : 1;
+        viewer.world.getItemAt(0).setOpacity(idx === 0 ? 1 : 0);
+        viewer.world.getItemAt(1).setOpacity(idx === 1 ? 1 : 0);
+        document.querySelectorAll('.toggles button').forEach(b => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    renderSidebar(manifest);  // counts, ratios, legend, notes
+  });
+
+  OpenSeadragon's two DZIs are loaded as sibling layers; toggling is just opacity. No custom tile source,  
+  no two-level hack, no sparse logic in JS — the sparseness is handled at build time by filling missing    
+  canvases with black.
+
+  Disk cost (the honest version)
+
+  DZI generation roughly doubles disk per representation because of the pyramid. Estimate per slide:       
+
+  ┌───────────────────────────────────────┬──────────┐
+  │                 Item                  │   Size   │
+  ├───────────────────────────────────────┼──────────┤
+  │ Existing assembled/source/            │   1.8 GB │
+  ├───────────────────────────────────────┼──────────┤
+  │ Existing assembled/visual/            │   1.8 GB │
+  ├───────────────────────────────────────┼──────────┤
+  │ New viewer/source.dzi + source_files/ │  ~3.5 GB │
+  ├───────────────────────────────────────┼──────────┤
+  │ New viewer/visual.dzi + visual_files/ │  ~3.5 GB │
+  ├───────────────────────────────────────┼──────────┤
+  │ Total                                 │ ~10.6 GB │
+  └───────────────────────────────────────┴──────────┘
+
+  Mitigations I'll bake into the build script:
+
+  1. --cleanup-originals flag to delete assembled/source/ and assembled/visual/ after the DZIs are
+  generated (the DZIs contain all the same pixel data). Saves 3.6 GB. Off by default — destructive
+  operation, must be opt-in.
+  2. --quality flag (default 85) to lower JPEG Q for smaller tiles. At Q=75 the pyramid shrinks ~25%.      
+  3. --source-only to skip the visual DZI if you only want source. Halves the new disk.
+
+  I'll document these in the README and the Phase 7 of the .qmd so the user can pick a disk-vs-quality     
+  tradeoff.
+
+  What this changes vs my earlier proposal
+
+  ┌───────────────────┬─────────────────────────────────────────┬─────────────────────────────────────┐    
+  │      Aspect       │             Earlier (wrong)             │          Revised (correct)          │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Tile source       │ OpenSeadragon.CustomTileSource,         │ Standard DZI, identical to your     │    
+  │                   │ hand-rolled                             │ example                             │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Levels            │ 2 (thumbnail + native), big zoom jumps  │ Full pyramid, ~16-17 levels, smooth │    
+  │                   │                                         │  zoom                               │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Build dep         │ None new                                │ pyvips (conda install -c            │    
+  │                   │                                         │ conda-forge pyvips libvips)         │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Build time        │ ~30 sec                                 │ ~2-5 min per slide (one-time per    │    
+  │                   │                                         │ output)                             │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Disk per slide    │ +5 MB                                   │ +7 GB (offsetable to +3.4 GB with   │    
+  │                   │                                         │ --cleanup-originals)                │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ JS complexity     │ ~300 lines (custom tile source + sparse │ ~150 lines (standard OSD init +     │    
+  │                   │  handling)                              │ sidebar)                            │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Correctness       │ Works at native zoom, ugly at zoom-out  │ Works at every zoom level           │    
+  ├───────────────────┼─────────────────────────────────────────┼─────────────────────────────────────┤    
+  │ Matches reference │ No                                      │ Yes (pathologyatlas, every WSI      │    
+  │  patterns         │                                         │ viewer ever)                        │    
+  └───────────────────┴─────────────────────────────────────────┴─────────────────────────────────────┘    
+
+  The correct version is simpler in code, standard in pattern, and only loses on disk and one extra        
+  dependency — both of which are reasonable costs for getting it right.
+
+  Open questions (revised, shorter)
+
+  The five questions from before reduce to three now that the architecture is standard:
+
+  1. pyvips install path. Add conda install -c conda-forge pyvips libvips to the docs and recommend conda? 
+  Or add a requirements-viewer.txt for pip install pyvips + a docs note about installing libvips
+  separately? My recommendation: document conda as primary, mention pip+libvips as advanced alternative.   
+  The user already uses miniconda based on the earlier nvidia-smi output (miniconda3\python.exe showed up  
+  in the GPU process list).
+  2. Cleanup default. Should --cleanup-originals be default-on once we trust the DZIs to be
+  lossless-enough? My recommendation: default-OFF for v1, switch the default after we've verified the DZI  
+  round-trip on a real slide. Keeps the safety net while we validate.
+  3. Build location. DZI output goes into <output_root>/viewer/ next to assembled/, patches/, morphometry/.
+   The viewer HTML/JS/CSS sit in the same viewer/ subdir. The user serves from <output_root> and opens     
+  viewer/viewer.html. Sound right? Or do you want the viewer files at the top level of <output_root> so the
+   URL is just /viewer.html?
+
+  Same five questions about features (auto-launch, notes scope, third "Numbered" view, raw % vs NAS        
+  binning, per-canvas counts) still apply — my recommendations there stand.
+
+  ---
+  Confirm or adjust:
+  1. Standard DZI via pyvips — yes/no
+  2. viewer/ subdirectory placement — yes / move to top level
+  3. Auto-launch browser via --serve — yes/no
+  4. Include the third "Numbered" morphometry view — yes/no
+  5. Default-off --cleanup-originals — yes/no
+
+  Or just say "build it with your defaults" and I'll proceed. Acknowledging the mistake on the
+  OpenSeadragon claim — thanks for the correction. The DZI route is meaningfully cleaner and the example   
+  you pointed me at is the right blueprint.
+
+
+
+
+
+
+ ---
+## QuPath integration plan
+
+  Now to your second request. I have the architectural shape from the four reference projects. Here's the synthesis and the proposed     
+  design.
+
+  What the four reference projects do, side-by-side
+
+  Project: kaiko-qupath
+  Trigger: Menu in QuPath, runs on selected annotations
+  Bridge: ProcessBuilder
+  Input format: JSON of {id, slide_path, roi}
+  Output format: predictions.json (class + confidence per annotation)
+  Write-back to QuPath: annotation.setPathClass() — classification only
+  ────────────────────────────────────────
+  Project: GrandQC-QuPath
+  Trigger: Menu, runs on whole slide
+  Bridge: ProcessBuilder
+  Input format: CLI args
+  Output format: PNG masks + GeoJSON (mask_to_geojson)
+  Write-back to QuPath: PathIO.readObjectsFromGeoJSON() + addObjects() — mask→polygon
+  ────────────────────────────────────────
+  Project: spider-qupath
+  Trigger: Script run on selected annotations
+  Bridge: ProcessBuilder
+  Input format: JSON of tile metadata
+  Output format: predictions.json (class per tile)
+  Write-back to QuPath: Per-tile rectangle annotations with setPathClass() — tile classification
+  ────────────────────────────────────────
+  Project: PinkKidney classify_annotation.groovy
+  Trigger: Script run on selected annotation
+  Bridge: ProcessBuilder
+  Input format: JSON {id, slide_path, roi}
+  Output format: predictions.json + per-tile attention
+  Write-back to QuPath: Annotation classification + child tile detections — classification + heatmap
+
+  Which pattern fits hepatocyte-app
+
+  hepatocyte-app's model is a semantic segmentation model, not a classifier. It produces a per-pixel class mask, not a single label per  
+  region. So the right reference is GrandQC-QuPath, with two adjustments:
+
+  1. We need to run on a user-selected ROI, not the whole slide. (kaiko/spider/PinkKidney pattern: read selected annotation bounds.)     
+  GrandQC's whole-slide mode is the wrong default for this use case — biopsies are small but inference still costs minutes; pathologists 
+  will want to scope it.
+  2. We have 5 classes, not 2 (tissue/artifact). Each class becomes its own PathClass with the existing color from main.py:49-56.        
+
+  Proposed architecture
+
+  ┌─ QuPath ─────────────────────────────────────────────────────┐
+  │                                                              │
+  │  1. Pathologist draws a Rectangle/Polygon annotation         │
+  │  2. Selects it, runs hepatocyte_segment.groovy               │
+  │                                                              │
+  │  ┌──────────────────────────────────────────────────────┐   │
+  │  │ hepatocyte_segment.groovy                             │   │
+  │  │  - reads selected annotation(s)                       │   │
+  │  │  - writes request.json: {slide_path, rois: [...]}     │   │
+  │  │  - ProcessBuilder venv\python.exe \                   │   │
+  │  │      hepatocyte_qupath_inference.py request.json out  │   │
+  │  │  - waits, reads result.geojson                        │   │
+  │  │  - PathIO.readObjectsFromGeoJSON() → addObjects()     │   │
+  │  └────────────────┬─────────────────────────────────────┘   │
+  └───────────────────┼──────────────────────────────────────────┘
+                      │ filesystem (JSON in, GeoJSON out)
+  ┌───────────────────▼──────────────────────────────────────────┐
+  │ hepatocyte_qupath_inference.py  (new, in hepatocyte-app/)    │
+  │                                                              │
+  │  - reads request.json                                        │
+  │  - opens slide via openslide                                 │
+  │  - for each ROI:                                             │
+  │      * extract patches at level 0 (512x512, stride 512)      │
+  │      * run WSISegmentationPipeline.model on tissue patches   │
+  │      * stitch patch masks into a single ROI-sized mask       │
+  │      * mask_to_geojson(): per-class connected components →   │
+  │        contour vectorization → polygons in slide coords      │
+  │  - writes result.geojson                                     │
+  │                                                              │
+  │  Reuses: utils.load_model, segmentation/pipeline preprocess, │
+  │          class_names/class_colors from main.py               │
+  └──────────────────────────────────────────────────────────────┘
+
+  Design decisions
+
+  1. Bridge: ProcessBuilder + filesystem JSON. All four reference projects converged on this. No HTTP server, no shared memory — just two
+   files (request.json in, result.geojson out) in a temp dir. Easy to debug, robust, identical to the patterns the user is already       
+  familiar with.
+  2. Coordinate system: slide-level 0 pixels. GeoJSON polygons in raw level-0 pixel coordinates. QuPath's PathIO.readObjectsFromGeoJSON  
+  expects this. PinkKidney's sectra_dicom_to_qupath.py is the closest reference for the conversion code.
+  3. Mask → polygon vectorization: OpenCV findContours. GrandQC's mask_to_geojson already uses this exact pattern.
+  opencv-python-headless==4.13.0.92 is already in requirements.txt. I'll use cv2.findContours(RETR_EXTERNAL, CHAIN_APPROX_TC89_KCOS) per 
+  class, with cv2.contourArea to filter out tiny noise blobs.
+  4. One PathClass per hepatocyte class. Five classes, colors copied from main.py:49-56 so QuPath overlays match the existing pipeline   
+  visualizations:
+    - Hepatocyte: Balloon Dystrophy (red)
+    - Hepatocyte: Mesenchymal (green)
+    - Hepatocyte: Non-nuclear (yellow)
+    - Hepatocyte: Normal (blue)
+    - Hepatocyte: Steatosis (purple)
+  5. One annotation per connected component. Not one giant multi-polygon per class. Lets the pathologist click individual cells, see     
+  counts, delete false positives, etc. — same UX as the existing morphometry visualizations.
+  6. Reuse, don't copy. The new Python entry point imports from segmentation/pipeline.py, utils.py, and the existing model setup. No     
+  duplicate inference code. The Groovy side uses PathIO.readObjectsFromGeoJSON() (the PinkKidney pattern), not OpenCV-in-Groovy or manual
+   ROI creation.
+  7. No new Python dependencies. Everything needed (opencv-python-headless, openslide-python, torch, numpy) is already in
+  requirements.txt.
+
+  File layout (proposed additions to K:\hepatocyte-app\)
+
+  hepatocyte-app/
+  ├── qupath/                              # NEW directory
+  │   ├── hepatocyte_segment.groovy        # User-facing Groovy script
+  │   ├── hepatocyte_qupath_config.groovy  # Path constants (python exe, repo dir)
+  │   └── README.md                        # Install + usage
+  ├── hepatocyte_qupath_inference.py       # NEW Python entry point (repo root)
+  └── HEPATOCYTE_APP_GUIDE.qmd             # Add Phase 7: QuPath integration
+
+  Three new files. Everything else is reuse. CLAUDE.md and the .qmd get the new phase appended.
+
+  What I need from you before implementing
+
+  A few decisions that affect scope:
+
+  1. Patch-stitch overlap. The current pipeline uses stride = patch_size = 512 (no overlap). At the seams between patches, the mask can  
+  show abrupt class transitions because each patch is classified independently. For the user-facing QuPath flow, do you want me to (a)   
+  keep stride=512 (fast, matches main.py output), or (b) add 50% overlap with averaging (slower, smoother boundaries). I lean (a) for the
+   first version — it matches what the existing pipeline produces, so users see consistent behavior.
+  2. Magnification level. Always level 0 (full res), or pick the best level matching a target MPP? The trained model expects level-0     
+  input, so I'll go with level 0 unless you say otherwise.
+  3. Minimum component area filter. Drop polygons smaller than N pixels² to suppress noise. Default in similar projects is ~10–20 pixels.
+   I'll start with 15 px² (configurable in the Groovy script).
+  4. What happens when no annotation is selected. Three options: (a) error out and tell the user to select something (spider-qupath      
+  behavior), (b) run on the entire slide (GrandQC behavior — slow), (c) prompt for a rectangle. I lean (a) — clearest UX, fail loudly.   
+  5. Should the Groovy side also write the per-class counts back into QuPath as measurements on a parent "ROI" annotation? Useful for the
+   pathologist to see "Balloon: 47, Steatosis: 23, Normal: 312" without opening the Excel report. Easy to add. My recommendation: yes.   
+  6. Should I also update the existing CPU bug in WSISegmentationPipeline (the device='cpu' default we already fixed) to make it
+  auto-detect everywhere, and forward device through End2EndPipeline? Right now main.py happens to work because the segmentation pipeline
+   picks cuda automatically. But if anyone constructs End2EndPipeline with explicit device=, it currently goes nowhere. My
+  recommendation: yes, plumb a device kwarg through End2EndPipeline while we're touching this area.
+
+  What will NOT be in the first version
+
+  To keep scope honest, these are deliberate exclusions for v1:
+
+  - No QuPath extension/.jar plugin. Just a Groovy script in qupath/, run via Automate → Script editor. Same model as the four reference 
+  projects. An installable extension is a separate task if you want one later.
+  - No menu integration (the kaiko-qupath "Extensions > AI Pathology Assistant" menu pattern). One script the user opens manually. Menu  
+  can be added later if it's useful.
+  - No batch mode across all project images. Single annotation at a time. GrandQC's whole-slide loop can be added later by wrapping the  
+  same Python entry point.
+  - No live progress bar in QuPath. The Groovy script blocks until Python finishes and prints stdout in the log panel. Same as all four  
+  reference projects.
+  - No model retraining or active learning. This is inference only; the model is fixed.
+
+  ---
+  Confirm or adjust the six decisions above and I'll proceed with implementation. I expect ~250 lines of Python
+  (hepatocyte_qupath_inference.py) + ~150 lines of Groovy (hepatocyte_segment.groovy) + a short README and a Phase 7 in the .qmd. Once   
+  the code is in place, we test the round-trip on the slide we just processed (ANON902ITK1MA_1_1.svs) — open it in QuPath, draw a small  
+  rectangle over a tissue area, run the script, and verify the polygons land in the right place with the right colors.

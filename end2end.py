@@ -121,8 +121,7 @@ class End2EndPipeline:
         Runs the full image processing workflow.
         """
         print(f"Pipeline started. Results will be saved to: {self.output_root}")
-        if not os.path.exists(self.output_root):
-            os.mkdir(self.output_root)
+        os.makedirs(self.output_root, exist_ok=True)
 
         patches_dir = os.path.join(self.output_root, 'patches')
 
@@ -178,7 +177,7 @@ class End2EndPipeline:
         images = os.listdir(path_to_source_images)
         predicts = os.listdir(path_to_predicts)
         morphometry_dir = os.path.join(self.output_root, 'morphometry')
-        os.mkdir(morphometry_dir)
+        os.makedirs(morphometry_dir, exist_ok=True)
         wsi_counts = []
         for image_file, predict_file in zip(images, predicts):
             try:

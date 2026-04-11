@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hepatocyte Cohort — {{ total }} case{{ '' if total == 1 else 's' }}</title>
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 14px;
+  color: #1a1a1a;
+  background: #f4f4f4;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 14px 28px;
+  background: #1f2937;
+  color: #f3f4f6;
+  border-bottom: 1px solid #111827;
+}
+header h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+header .meta {
+  font-size: 12px;
+  color: #9ca3af;
+}
+header .disclaimer {
+  margin-left: auto;
+  font-size: 11px;
+  color: #fca5a5;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 600;
+  padding: 4px 8px;
+  border: 1px solid #7f1d1d;
+  border-radius: 3px;
+  background: rgba(127, 29, 29, 0.3);
+}
+main {
+  padding: 28px;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  font-size: 13px;
+  color: #4b5563;
+}
+.toolbar label { font-weight: 500; }
+.toolbar select {
+  padding: 4px 8px;
+  border: 1px solid #d1d5db;
+  background: #fff;
+  border-radius: 4px;
+  font-size: 13px;
+}
+.empty {
+  margin: 60px 0;
+  text-align: center;
+  color: #9ca3af;
+  font-size: 15px;
+}
+.empty code {
+  background: #e5e7eb;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 18px;
+}
+.card {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.1s, box-shadow 0.1s, transform 0.05s;
+}
+.card:hover {
+  border-color: #2563eb;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.1);
+  transform: translateY(-1px);
+}
+.card .title {
+  font-weight: 600;
+  font-size: 15px;
+  color: #111827;
+  word-break: break-all;
+}
+.card .case {
+  font-size: 11px;
+  color: #6b7280;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.card .dims {
+  font-size: 11px;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+}
+.card .total {
+  font-size: 22px;
+  font-weight: 600;
+  color: #1f2937;
+  font-variant-numeric: tabular-nums;
+}
+.card .total small {
+  font-size: 11px;
+  font-weight: 400;
+  color: #9ca3af;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-left: 4px;
+}
+.card .ratios {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  font-size: 12px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid #f3f4f6;
+}
+.card .ratios .label {
+  color: #6b7280;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.card .ratios .value {
+  font-size: 15px;
+  font-weight: 600;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+}
+.card .open {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #2563eb;
+  font-weight: 500;
+}
+.classbar {
+  display: flex;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 4px;
+}
+.classbar div {
+  height: 100%;
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Hepatocyte Cohort</h1>
+  <div class="meta">{{ total }} case{{ '' if total == 1 else 's' }} · served from {{ '/' }}</div>
+  <div class="disclaimer">Research use only — NOT FOR CLINICAL DIAGNOSIS</div>
+</header>
+
+<main>
+  {% if cases %}
+  <div class="toolbar">
+    <label for="sort-by">Sort by:</label>
+    <select id="sort-by">
+      <option value="case">Case ID</option>
+      <option value="total" selected>Total cells</option>
+      <option value="steatosis">Steatosis %</option>
+      <option value="balloon">Balloon %</option>
+    </select>
+  </div>
+
+  <div class="grid" id="grid">
+    {% for c in cases %}
+    <a class="card"
+       href="/case/{{ c.case_path }}/"
+       data-case="{{ c.case_path }}"
+       data-total="{{ c.total_cells }}"
+       data-steatosis="{{ c.steatosis_pct or 0 }}"
+       data-balloon="{{ c.balloon_pct or 0 }}">
+      <div class="case">{{ c.case }}</div>
+      <div class="title">{{ c.slide }}</div>
+      <div class="dims">
+        {% if c.width %}{{ '{:,}'.format(c.width) }} × {{ '{:,}'.format(c.height) }} px{% endif %}
+        {% if c.mpp %} · MPP {{ '{:.3f}'.format(c.mpp) }}{% endif %}
+        {% if c.magnification %} · {{ c.magnification }}×{% endif %}
+      </div>
+      <div class="total">
+        {{ '{:,}'.format(c.total_cells) }}<small>cells</small>
+      </div>
+      {# class color bar — proportional to counts #}
+      {% set total = c.total_cells if c.total_cells > 0 else 1 %}
+      <div class="classbar">
+        {% set b = c.counts.get('balloon_dystrophy', 0) %}
+        {% set m = c.counts.get('mesenchymal_cells', 0) %}
+        {% set n = c.counts.get('non_nuclear', 0) %}
+        {% set r = c.counts.get('relatively_normal', 0) %}
+        {% set s = c.counts.get('steatosis', 0) %}
+        <div style="width:{{ r/total*100 }}%;background:rgb(25,127,204)"></div>
+        <div style="width:{{ n/total*100 }}%;background:rgb(255,229,76)"></div>
+        <div style="width:{{ b/total*100 }}%;background:rgb(204,51,51)"></div>
+        <div style="width:{{ s/total*100 }}%;background:rgb(102,25,153)"></div>
+        <div style="width:{{ m/total*100 }}%;background:rgb(76,178,76)"></div>
+      </div>
+      <div class="ratios">
+        <div>
+          <div class="label">Steatosis</div>
+          <div class="value">
+            {% if c.steatosis_pct is not none %}{{ '{:.1f}'.format(c.steatosis_pct) }}%{% else %}—{% endif %}
+          </div>
+        </div>
+        <div>
+          <div class="label">Balloon dys.</div>
+          <div class="value">
+            {% if c.balloon_pct is not none %}{{ '{:.1f}'.format(c.balloon_pct) }}%{% else %}—{% endif %}
+          </div>
+        </div>
+      </div>
+      <div class="open">Open viewer →</div>
+    </a>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty">
+    <p>No processed cases found in <code>{{ '{}'.format('K:\\liver-tru-cut-medical\\data\\hepatocyte-app-pipeline-output') }}</code>.</p>
+    <p>Run <code>python main.py</code> after extracting slides into <code>K:\liver-tru-cut-medical\extractedData\&lt;case&gt;\</code>.</p>
+  </div>
+  {% endif %}
+</main>
+
+<script>
+// Client-side sort. The cards have data-* attributes; we just reorder them.
+(function() {
+  const grid = document.getElementById('grid');
+  const select = document.getElementById('sort-by');
+  if (!grid || !select) return;
+  function applySort() {
+    const key = select.value;
+    const cards = Array.from(grid.children);
+    cards.sort((a, b) => {
+      if (key === 'case') {
+        return a.dataset.case.localeCompare(b.dataset.case);
+      }
+      const av = parseFloat(a.dataset[key]) || 0;
+      const bv = parseFloat(b.dataset[key]) || 0;
+      return bv - av;  // descending for numeric sorts
+    });
+    cards.forEach(c => grid.appendChild(c));
+  }
+  select.addEventListener('change', applySort);
+  applySort();
+})();
+</script>
+</body>
+</html>

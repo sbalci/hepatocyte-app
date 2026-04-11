@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hepatocyte Viewer</title>
+<link rel="stylesheet" href="viewer.css">
+<script src="https://cdn.jsdelivr.net/npm/openseadragon@5.0.1/build/openseadragon/openseadragon.min.js"></script>
+</head>
+<body>
+<header>
+  <a id="back-link" href="/" title="Back to cohort" style="display:none;color:#9ca3af;text-decoration:none;font-size:13px;">← Cohort</a>
+  <div class="title">
+    <h1 id="slide-id">Loading…</h1>
+    <div id="slide-meta"></div>
+  </div>
+  <div class="toggles" role="group" aria-label="View mode">
+    <button data-mode="source" class="active" title="Source image only (key: 1)">Source</button>
+    <button data-mode="visual" title="Source + colored prediction overlay (key: 2)">With predictions</button>
+  </div>
+  <div class="disclaimer">
+    Research use only — NOT FOR CLINICAL DIAGNOSIS
+  </div>
+</header>
+
+<main>
+  <div id="osd"></div>
+
+  <aside id="sidebar">
+    <section class="counts">
+      <h2>Cells per class</h2>
+      <table id="counts-table">
+        <thead><tr><th>Class</th><th>Count</th><th>Bar</th></tr></thead>
+        <tbody></tbody>
+        <tfoot><tr><td>Total</td><td id="total-count">—</td><td></td></tr></tfoot>
+      </table>
+    </section>
+
+    <section class="ratios">
+      <h2>Hepatocyte ratios</h2>
+      <p class="hint">Computed against (Normal + Steatosis + Balloon dystrophy).</p>
+      <table id="ratios-table">
+        <tbody>
+          <tr><th>Steatosis</th><td id="ratio-steatosis">—</td></tr>
+          <tr><th>Balloon dystrophy</th><td id="ratio-balloon">—</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="legend">
+      <h2>Class legend</h2>
+      <ul id="legend-list"></ul>
+    </section>
+
+    <section class="notes">
+      <h2>Pathologist notes</h2>
+      <p class="hint">Saved locally in this browser only.</p>
+      <textarea id="notes" rows="6" placeholder="Free-text notes for this slide…"></textarea>
+      <div class="note-actions">
+        <button id="export-notes">Download as JSON</button>
+        <span id="notes-status"></span>
+      </div>
+    </section>
+
+    <section class="shortcuts">
+      <h2>Keyboard</h2>
+      <dl>
+        <dt>1</dt><dd>Source view</dd>
+        <dt>2</dt><dd>Visual overlay</dd>
+        <dt>0</dt><dd>Fit to viewer</dd>
+        <dt>+ / −</dt><dd>Zoom</dd>
+        <dt>f</dt><dd>Fullscreen</dd>
+      </dl>
+    </section>
+  </aside>
+</main>
+
+<script src="viewer.js"></script>
+</body>
+</html>

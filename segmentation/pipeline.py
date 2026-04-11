@@ -50,7 +50,7 @@ class WSISegmentationPipeline:
             model: torch.nn.Module,
             data_processor: AbstractImageIterator,
             predict_visualizer: PredictVisualizer,
-            batch_size: int = 1, device: str = 'cpu'):
+            batch_size: int = 1, device: str = None):
         """
         Initialize the WSI segmentation pipeline.
 

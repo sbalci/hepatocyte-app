@@ -1,0 +1,16 @@
+{
+  "slide_path": "K:\\liver-tru-cut-medical\\extractedData\\ANON902ITK1MA\\ANON902ITK1MA_1_1.svs",
+  "model_path": "K:\\hepatocyte-app\\weights\\baseline-1-jit.pth",
+  "rois": [
+    {
+      "id": "rich-roi",
+      "x": 89088,
+      "y": 3072,
+      "w": 2048,
+      "h": 2048
+    }
+  ],
+  "patch_size": 512,
+  "min_area": 15,
+  "device": "auto"
+}
