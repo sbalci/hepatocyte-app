@@ -24,6 +24,8 @@
  */
 
 import qupath.lib.images.servers.ImageServerProvider
+import qupath.lib.gui.QuPathGUI
+import javafx.application.Platform
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -110,6 +112,19 @@ for (Path path : files) {
 
 // Persist project changes to disk.
 project.syncChanges()
+
+// Force the GUI's project browser (the Image list panel on the left) to
+// re-read the project file. Without this, newly added slides only appear
+// after the user closes and reopens the project. Wrapped in Platform.runLater
+// because UI updates must run on the JavaFX thread.
+Platform.runLater {
+    try {
+        QuPathGUI.getInstance().refreshProject()
+    } catch (Throwable t) {
+        print "WARNING: refreshProject() failed: " + t.message
+        print "         Close and reopen the project to see the new slides."
+    }
+}
 
 print ""
 print "=== SUMMARY ==="

@@ -120,6 +120,7 @@ class Case:
     magnification: str
     counts: dict[str, int]
     predict_patches: dict[tuple[int, int], Path]
+    runs: dict[str, dict[tuple[int, int], Path]]  # run_name -> patches dict
     lut: np.ndarray
     slide: openslide.OpenSlide = field(repr=False)
     dz: DeepZoomGenerator = field(repr=False)
@@ -153,6 +154,36 @@ def _load_predict_patches(predict_dir: Path) -> dict[tuple[int, int], Path]:
         if m:
             out[(int(m.group(1)), int(m.group(2)))] = f
     return out
+
+
+# Map of human-readable labels for known run directory suffixes.
+_RUN_LABELS = {
+    "default": "Default",
+    "mpp_adjusted": "MPP-adjusted (40x equiv.)",
+    "native": "Native resolution",
+}
+
+
+def _discover_runs(patches_dir: Path) -> dict[str, dict[tuple[int, int], Path]]:
+    """Scan for predict_patches* directories and return {run_name: patches_dict}.
+
+    - ``predict_patches/``          -> run name ``"default"``
+    - ``predict_patches_<suffix>/`` -> run name ``<suffix>``
+    """
+    runs: dict[str, dict[tuple[int, int], Path]] = {}
+    parent = patches_dir.parent  # the ``patches/`` directory
+    if not parent.is_dir():
+        return runs
+    for d in sorted(parent.iterdir()):
+        if not d.is_dir():
+            continue
+        if d.name == "predict_patches":
+            runs["default"] = _load_predict_patches(d)
+        elif d.name.startswith("predict_patches_"):
+            suffix = d.name[len("predict_patches_"):]
+            if suffix:
+                runs[suffix] = _load_predict_patches(d)
+    return runs
 
 
 def _read_morphometry_counts(out_dir: Path) -> dict[str, int]:
@@ -198,6 +229,7 @@ def get_case(case_name: str, slide_name: str) -> Case | None:
     slide = openslide.OpenSlide(str(svs_path))
     dz = DeepZoomGenerator(slide, tile_size=TILE_SIZE, overlap=OVERLAP, limit_bounds=False)
     width, height = slide.level_dimensions[0]
+    runs = _discover_runs(out_dir / "patches" / "predict_patches")
     case = Case(
         case_name=case_name,
         slide_name=slide_name,
@@ -210,7 +242,8 @@ def get_case(case_name: str, slide_name: str) -> Case | None:
         mpp_y=float(slide.properties.get("openslide.mpp-y", 0) or 0),
         magnification=slide.properties.get("aperio.AppMag", "") or "",
         counts=_read_morphometry_counts(out_dir),
-        predict_patches=_load_predict_patches(out_dir / "patches" / "predict_patches"),
+        predict_patches=runs.get("default", {}),
+        runs=runs,
         lut=_LUT,
         slide=slide,
         dz=dz,
@@ -305,9 +338,15 @@ def make_dzi_xml(width: int, height: int, fmt: str) -> str:
 # Visual tile rendering (on-demand from predict_patches)
 # ---------------------------------------------------------------------------
 
-def render_visual_tile(case: Case, level: int, col: int, row: int) -> Image.Image | None:
+def render_visual_tile(case: Case, level: int, col: int, row: int,
+                       patches: dict[tuple[int, int], Path] | None = None) -> Image.Image | None:
     """Build the RGBA overlay tile for (level, col, row), or return None if there
-    is no overlay content for this tile (sparse skip)."""
+    is no overlay content for this tile (sparse skip).
+
+    *patches* overrides which predict_patches dict to use (for multi-run support).
+    """
+    if patches is None:
+        patches = case.predict_patches
     if not (0 <= level <= case.max_level):
         return None
 
@@ -346,7 +385,7 @@ def render_visual_tile(case: Case, level: int, col: int, row: int) -> Image.Imag
 
     for py in range(py0, l0_y1, PATCH_SIZE):
         for px in range(px0, l0_x1, PATCH_SIZE):
-            patch_path = case.predict_patches.get((px, py))
+            patch_path = patches.get((px, py))
             if patch_path is None:
                 continue
 
@@ -439,13 +478,18 @@ def cached_source_tile(case_name: str, slide_name: str, level: int,
 
 @lru_cache(maxsize=TILE_CACHE_SIZE)
 def cached_visual_tile(case_name: str, slide_name: str, level: int,
-                       col: int, row: int) -> bytes | None:
+                       col: int, row: int,
+                       run_name: str = "default") -> bytes | None:
     """Returns RGBA PNG bytes for a visual overlay tile, or None if there is
-    no prediction content for that tile (sparse skip)."""
+    no prediction content for that tile (sparse skip).
+
+    *run_name* selects which predict_patches directory to render from.
+    """
     case = get_case(case_name, slide_name)
     if case is None:
         return None
-    img = render_visual_tile(case, level, col, row)
+    patches = case.runs.get(run_name, case.predict_patches)
+    img = render_visual_tile(case, level, col, row, patches=patches)
     if img is None:
         return None
     buf = io.BytesIO()
@@ -503,6 +547,25 @@ def case_manifest(case_name: str, slide_name: str):
     case = get_case(case_name, slide_name)
     if case is None:
         abort(404)
+    # Re-discover runs on every manifest request (just a dir listing, ~0 ms)
+    # so new/deleted predict_patches_* dirs are reflected without restarting.
+    # Replace (not update) so deleted directories disappear from the list.
+    fresh_runs = _discover_runs(case.out_dir / "patches" / "predict_patches")
+    case.runs = fresh_runs
+
+    # Build run list for the frontend. Only include non-default runs if
+    # they actually have patches (the directory might exist but be empty).
+    runs = []
+    for rn in sorted(case.runs.keys()):
+        if rn != "default" and not case.runs[rn]:
+            continue  # skip empty alternative runs
+        label = _RUN_LABELS.get(rn, rn.replace("_", " ").title())
+        dzi = "visual.dzi" if rn == "default" else f"visual_{rn}.dzi"
+        runs.append({"name": rn, "label": label, "dzi": dzi})
+    # If no runs discovered at all, still include the default entry.
+    if not runs:
+        runs = [{"name": "default", "label": "Default", "dzi": "visual.dzi"}]
+
     return jsonify(
         {
             "slide_id": case.slide_name,
@@ -520,6 +583,7 @@ def case_manifest(case_name: str, slide_name: str):
                 "source": "source.dzi",
                 "visual": "visual.dzi",
             },
+            "runs": runs,
             "classes": CLASSES,
             "counts": case.counts,
             "back_url": "/",
@@ -552,6 +616,30 @@ def case_visual_dzi(case_name: str, slide_name: str):
 @app.route("/case/<case_name>/<slide_name>/visual_files/<int:level>/<int:col>_<int:row>.png")
 def case_visual_tile(case_name: str, slide_name: str, level: int, col: int, row: int):
     data = cached_visual_tile(case_name, slide_name, level, col, row)
+    return _tile_response(data, "image/png")
+
+
+# --- Named-run routes (OSD derives tile URLs from the DZI path, so
+#     visual_<run>.dzi -> visual_<run>_files/<level>/<col>_<row>.png) ---
+
+@app.route("/case/<case_name>/<slide_name>/visual_<run_name>.dzi")
+def case_visual_run_dzi(case_name: str, slide_name: str, run_name: str):
+    case = get_case(case_name, slide_name)
+    if case is None:
+        abort(404)
+    # Lazy-discover the run if it wasn't known at Case construction time.
+    if run_name not in case.runs:
+        case.runs.update(_discover_runs(case.out_dir / "patches" / "predict_patches"))
+    if run_name not in case.runs:
+        abort(404)
+    return Response(make_dzi_xml(case.width, case.height, "png"), mimetype="application/xml")
+
+
+@app.route("/case/<case_name>/<slide_name>/visual_<run_name>_files/<int:level>/<int:col>_<int:row>.png")
+def case_visual_run_tile(case_name: str, slide_name: str, run_name: str,
+                         level: int, col: int, row: int):
+    data = cached_visual_tile(case_name, slide_name, level, col, row,
+                              run_name=run_name)
     return _tile_response(data, "image/png")
 
 

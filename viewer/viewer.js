@@ -158,12 +158,49 @@
   });
 
   // ---------------------------------------------------------------------
-  // OpenSeadragon — multi-image overlay pattern.
-  // Both DZIs are passed in the constructor as wrapper objects with the
-  // SAME x, y, width so they overlap pixel-for-pixel in world coordinates.
-  // Source is index 0 (always opaque). Visual is index 1, starts hidden,
-  // toggled by changing its opacity.
+  // Multi-run support.
+  // manifest.runs is an array of {name, label, dzi}. Each run gets its
+  // own OSD tiled image (all overlapping at the same world coords) AND
+  // its own toggle button in the header.
+  // Index 0 is always the source layer. Indices 1..N are the visual
+  // runs. Only the active run has opacity > 0.
   // ---------------------------------------------------------------------
+  const runs = manifest.runs || [{ name: 'default', label: 'Default', dzi: 'visual.dzi' }];
+  const hasMultipleRuns = runs.length > 1;
+
+  // Build tileSources: source first, then one visual per run.
+  const tileSources = [
+    { tileSource: manifest.sources.source, x: 0, y: 0, width: 1, opacity: 1 },
+  ];
+  for (const run of runs) {
+    tileSources.push({ tileSource: run.dzi, x: 0, y: 0, width: 1, opacity: 0 });
+  }
+
+  // Replace the static "With predictions" button with one button per run.
+  // When only one run exists, the button says "With predictions" (original UX).
+  // When multiple runs exist, each button is labeled with the run name.
+  const togglesDiv = document.querySelector('.toggles');
+  // Remove all buttons except Source.
+  togglesDiv.querySelectorAll('button:not([data-mode="source"])').forEach(b => b.remove());
+  for (const run of runs) {
+    const btn = document.createElement('button');
+    btn.dataset.mode = 'visual';
+    btn.dataset.run = run.name;
+    if (hasMultipleRuns) {
+      btn.textContent = run.label;
+      btn.title = `Show ${run.label} overlay (key: ${runs.indexOf(run) + 2})`;
+    } else {
+      btn.textContent = 'With predictions';
+      btn.title = 'Source + colored prediction overlay (key: 2)';
+    }
+    togglesDiv.appendChild(btn);
+  }
+
+  // Map from run name to OSD world item index (1-based; 0 is source).
+  const runItemIndex = {};
+  runs.forEach((r, i) => { runItemIndex[r.name] = i + 1; });
+  let activeRunName = runs[0].name;
+
   const viewer = OpenSeadragon({
     id: 'osd',
     prefixUrl: 'https://cdn.jsdelivr.net/npm/openseadragon@5.0.1/build/openseadragon/images/',
@@ -181,38 +218,29 @@
     crossOriginPolicy: false,
     homeFillsViewer: false,
     visibilityRatio: 0.5,
-    tileSources: [
-      {
-        tileSource: manifest.sources.source,
-        x: 0,
-        y: 0,
-        width: 1,
-        opacity: 1,
-      },
-      {
-        tileSource: manifest.sources.visual,
-        x: 0,
-        y: 0,
-        width: 1,
-        opacity: 0,
-      },
-    ],
+    tileSources: tileSources,
   });
 
   let sourceItem = null;
-  let visualItem = null;
+  // Visual items keyed by run name.
+  const visualItems = {};
   let activeMode = 'source';
 
   viewer.addHandler('open', () => {
-    if (viewer.world.getItemCount() >= 2) {
-      sourceItem = viewer.world.getItemAt(0);
-      visualItem = viewer.world.getItemAt(1);
-      // Make sure they really overlap at (0,0,1,*) — defensive override in
-      // case OSD set the second item somewhere else.
+    const world = viewer.world;
+    if (world.getItemCount() >= 2) {
+      sourceItem = world.getItemAt(0);
       const sb = sourceItem.getBounds();
-      visualItem.setPosition(new OpenSeadragon.Point(sb.x, sb.y), true);
-      visualItem.setWidth(sb.width, true);
-      // Snap viewport to fit the source layer.
+      // Pin every visual layer to the source bounds.
+      for (const run of runs) {
+        const idx = runItemIndex[run.name];
+        if (idx < world.getItemCount()) {
+          const item = world.getItemAt(idx);
+          visualItems[run.name] = item;
+          item.setPosition(new OpenSeadragon.Point(sb.x, sb.y), true);
+          item.setWidth(sb.width, true);
+        }
+      }
       viewer.viewport.fitBounds(sb, true);
     }
   });
@@ -229,29 +257,50 @@
     console.error('add-item-failed', event);
   });
 
-  function setMode(mode) {
-    if (mode === activeMode) return;
-    activeMode = mode;
-    if (visualItem) {
-      visualItem.setOpacity(mode === 'visual' ? 1 : 0);
+  function activateButton(runName) {
+    // Set the active run and show its overlay. If runName is null, show source.
+    const isSource = !runName;
+    activeMode = isSource ? 'source' : 'visual';
+    if (runName) activeRunName = runName;
+
+    // Update overlay opacities.
+    for (const rn of Object.keys(visualItems)) {
+      visualItems[rn].setOpacity(rn === runName ? 1 : 0);
     }
+    // Update button highlight.
     document.querySelectorAll('.toggles button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.mode === mode);
+      if (b.dataset.mode === 'source') {
+        b.classList.toggle('active', isSource);
+      } else {
+        b.classList.toggle('active', b.dataset.run === runName);
+      }
     });
   }
 
   document.querySelectorAll('.toggles button').forEach((btn) => {
-    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+    btn.addEventListener('click', () => {
+      if (btn.dataset.mode === 'source') {
+        activateButton(null);
+      } else {
+        activateButton(btn.dataset.run);
+      }
+    });
   });
 
   document.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') return;
     switch (e.key) {
       case '1':
-        setMode('source');
+        activateButton(null);
         break;
       case '2':
-        setMode('visual');
+        if (runs.length > 0) activateButton(runs[0].name);
+        break;
+      case '3':
+        if (runs.length > 1) activateButton(runs[1].name);
+        break;
+      case '4':
+        if (runs.length > 2) activateButton(runs[2].name);
         break;
       case '0':
         viewer.viewport.goHome();

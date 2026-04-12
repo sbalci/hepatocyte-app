@@ -27,6 +27,15 @@ Single Flask app that serves the entire cohort with **zero pre-generated tile fi
 
 Run as `venv\Scripts\python.exe viewer\server.py` (auto-opens browser to `http://127.0.0.1:8000/`). `--no-browser`, `--port`, `--host` flags. Add `flask` to requirements.txt — done. **The backend wins because:** 50k+ JPEG tiles per slide × 256 KB cluster slot on K: drive = 13 GB/slide of disk waste. Backend generates everything in memory → 0 tile files → ~14 GB saved per slide.
 
+**Multi-run overlay comparison**: the viewer auto-discovers `predict_patches_*` directories alongside the default `predict_patches/` in each slide's `patches/` folder. Each directory becomes a toggle button in the viewer header. Primary use: comparing native-resolution vs MPP-adjusted inference on 20x slides. `main.py` auto-generates `predict_patches_mpp_adjusted/` for 20x slides after the main pipeline (use `--no-mpp` to skip). 40x slides are skipped (scale ~1.0, no comparison needed). See Step 8.8 in the guide. Key implementation details:
+- `_discover_runs()` in `server.py` scans `patches/` for dirs matching `predict_patches_<suffix>`. Suffix becomes the run name.
+- Named runs get their own routes: `visual_<run>.dzi` / `visual_<run>_files/` (OSD derives tile URLs from the DZI path).
+- `manifest.json` includes a `runs` array: `[{name, label, dzi}, ...]`. Frontend dynamically creates one button per run. Single-run slides show "With predictions" (original UX); multi-run slides show "Default" + "MPP-adjusted (40x equiv.)".
+- `cached_visual_tile()` takes `run_name` param so different runs cache independently.
+- Manifest endpoint replaces `case.runs` on every request (not update — so deleted dirs disappear).
+- **MPP rerun alignment**: `rerun_with_mpp.py` reads the full 512x512 level-0 area, downscales to ~256 (FOV matching), upscales back to 512 (model input), runs inference. The 512x512 mask maps 1:1 to the level-0 area — no mask rescaling. Earlier versions that read only 256px at level-0 produced misaligned overlays.
+- **GPU memory caveat**: the rerun script and QuPath inference both load the model on GPU. Don't run them concurrently — the second process can crash with access violation (`0xC0000005`).
+
 ### Snapshot mode: static `viewer/build_viewer.py` (Phase 7)
 
 Pre-generates `source.dzi` (JPEG, from openslide) + `visual.dzi` (transparent PNG, from `predict_patches/`) into the case's output directory, plus copies `viewer.html/js/css` and writes `manifest.json`. Output is fully self-contained — `python -m http.server` from the directory serves it without any backend.
@@ -68,7 +77,26 @@ The build uses only packages already in `requirements.txt` (no `pyvips`, no `con
 
 ## QuPath menu (Phase 9 / Step 9.M) — **verified working in production**
 
-`qupath/hepatocyte_menu.groovy` is the **recommended entry point** for the QuPath workflow. Install once per QuPath session via `Automate → Script editor → File → Open → Run`. It registers `Extensions → Hepatocyte` with five items: `1️⃣ Import slides from folder...`, `2️⃣ Run inference on selected annotations`, `Settings...`, `Reset settings`, `About / Help`. End-to-end tested: install → import slides → draw wand annotation → run inference → polygons appear with per-class measurements + Excel report.
+`qupath/hepatocyte_menu.groovy` is the **recommended entry point** for the QuPath workflow. Install once per QuPath session via `Automate → Script editor → File → Open → Run`. It registers `Extensions → Hepatocyte` with these items:
+
+- `1. Import slides from folder...` — folder picker → recursive `*.svs` glob → add to project → set H&E. Idempotent.
+- `2. Run inference on selected annotations` — per-region inference on the open slide.
+- `3. Run inference on whole project (unlabelled / tissue)` — iterates every image, finds inference candidates, runs Python once per slide, persists each via `entry.saveImageData()`. Idempotent (skips annotations that already have `Hepatocyte: total` measurement).
+- `4. Auto-detect tissue (current slide)` — runs QuPath's built-in `SimpleTissueDetection2` plugin with **MPP-aware minimum area** so detected tissue is always ≥ one model patch.
+- `5. Auto-detect tissue (whole project)` — same as 4. but iterates the project via `QPEx.setBatchProjectAndImage`.
+- Settings... / Reset: Reset / Help: About — config dialog (path pickers + numeric fields), reset, info.
+
+End-to-end verified on real slides: import → tissue detect → batch inference → polygons + per-class measurements + Excel reports.
+
+**Key invariants future-Claude must NOT break**:
+
+- **`isInferenceCandidate(ann)` filter**: returns `true` for any annotation whose PathClass is NOT one of `HEPATOCYTE_PREDICTION_CLASSES = ["Balloon dystrophy", "Mesenchymal", "Non-nuclear", "Normal", "Steatosis"]`. This is what makes whole-project inference both (a) skip the model's own predictions (avoiding recursive re-processing) and (b) include auto-detected `Tissue` annotations. Don't switch back to a `pathClass == null` check — it would exclude tissue regions.
+- **`Hepatocyte: total` measurement** is the idempotency sentinel for re-runs. Don't remove it.
+- **MPP-aware patch reading** in `hepatocyte_qupath_inference.py::run_roi`: detects slide MPP, computes `scale = slide_mpp / target_mpp`, reads `(patch_size / scale)`-sized regions at level 0 and upsamples to `patch_size` before feeding to the model. For 20× slides this means reading 256 and upsampling to 512. **Without this, the model produces garbage on non-40× scans.** The test that proves it: the same wand region on `ANONF23KTK15C_1_1.svs` (MPP 0.504) went from 235 polygons (94% steatosis, broken) to 1035 polygons (41% steatosis, balanced) after enabling MPP awareness.
+- **MPP-aware tissue minimum area** in `effectiveTissueMinAreaMicrons(imgData)`: the floor is `max(configured, (minRoiSize * mpp)²)` so detected tissue islands always fit at least one model patch. Don't strip this — the user explicitly asked for it.
+- **Per-slide param JSON** in `detectTissueWholeProject`: `tissueDetectionParamsJson(imgData)` is recomputed inside the loop because each slide may have a different MPP. Don't hoist it outside the loop.
+- **Shared inference helper**: `processSlideAnnotations(imageData, annotations, slidePath)` does the actual round-trip (build request → ProcessBuilder Python → parse GeoJSON → addObjects → set measurements). Both `runInferenceFromMenu` (single slide, GUI) and `runInferenceWholeProject` (batch) call it. Don't duplicate the logic — keep the helper as the single source of truth.
+- **Plain string concatenation in CONFIG**: still required (Bug #4 from Phase 9 pitfalls — see the qmd). Don't use GString templates `"${REPO}/..."` for paths.
 
 - **Settings persist** in `<qupath_project>/config/hepatocyte_config.json` via `GsonTools` (Spider-pattern). Survives QuPath restarts; only the menu wiring needs to be reinstalled.
 - **The menu duplicates the inference logic** from `hepatocyte_segment.groovy` (~150 lines) rather than importing it, because Groovy script-evaluation in QuPath's editor is fragile. **If you fix a bug in one, mirror it in the other.** The two share `qupath/hepatocyte_qupath_inference.py` (the Python side) so most fixes are Python-only and apply to both.

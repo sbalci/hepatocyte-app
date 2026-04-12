@@ -5,6 +5,12 @@ Dynamically discovers all extracted SVS slides under
 K:\\liver-tru-cut-medical\\extractedData\\ and runs the segmentation + assembly +
 morphometry pipeline on each one that hasn't already been processed.
 
+After the main pipeline, an MPP-adjusted comparison run is generated for every
+slide that doesn't already have one. This produces a second set of predictions
+(``predict_patches_mpp_adjusted/``) that the cohort viewer shows as a toggleable
+overlay alongside the default predictions — useful for comparing native-resolution
+vs 40x-equivalent inference on 20x slides.
+
 Convention:
     K:\\liver-tru-cut-medical\\extractedData\\<case>\\<slide>.svs
         ↓
@@ -23,6 +29,7 @@ CLI overrides:
     python main.py --slide path/to.svs   # process a single slide explicitly
     python main.py --force               # re-process slides even if output exists
     python main.py --list                # list discovered slides without running
+    python main.py --no-mpp              # skip the MPP-adjusted comparison run
 
 Author: [Melikbekyan Ashot] (original); dynamic discovery added later.
 """
@@ -89,6 +96,32 @@ def is_processed(out_dir: Path) -> bool:
     return (out_dir / "morphometry" / "morphometry_report.xlsx").exists()
 
 
+def needs_mpp_run(svs_path: Path, out_dir: Path, run_name: str = "mpp_adjusted",
+                   target_mpp: float = 0.25) -> bool:
+    """Check whether this slide needs an MPP-adjusted comparison run.
+
+    Returns False (no run needed) if:
+    - The slide is already at ~target MPP (40x slides, scale ~1.0)
+    - The run already exists on disk
+    """
+    # Check if already generated.
+    d = out_dir / "patches" / f"predict_patches_{run_name}"
+    if d.is_dir() and any(d.glob("predict_*.png")):
+        return False
+    # Check if the slide is already at the target magnification.
+    try:
+        import openslide
+        with openslide.OpenSlide(str(svs_path)) as s:
+            slide_mpp = float(s.properties.get("openslide.mpp-x", 0) or 0)
+            if slide_mpp > 0 and target_mpp > 0:
+                scale = slide_mpp / target_mpp
+                if abs(scale - 1.0) < 0.15:
+                    return False  # already at target MPP
+    except Exception:
+        pass
+    return True
+
+
 def run_one(model, svs_path: Path, out_dir: Path) -> None:
     print(f"\n{'='*70}")
     print(f"Processing: {svs_path}")
@@ -118,6 +151,8 @@ def main() -> int:
                     help="Re-process slides even if output already exists")
     ap.add_argument("--list", action="store_true",
                     help="List discovered slides and their status, then exit")
+    ap.add_argument("--no-mpp", action="store_true",
+                    help="Skip the MPP-adjusted comparison rerun")
     args = ap.parse_args()
 
     # Discover (or use --slide override).
@@ -144,47 +179,87 @@ def main() -> int:
     todo: list[tuple[Path, Path]] = []
     for svs, out in candidates:
         status = "DONE" if is_processed(out) else "TODO"
+        mpp_needed = needs_mpp_run(svs, out)
+        mpp_status = "mpp:TODO" if mpp_needed else "mpp:ok"
         if args.force or status == "TODO":
             todo.append((svs, out))
         marker = "  " if args.force or status == "TODO" else "* "
-        print(f"  {marker}[{status}] {svs.parent.name}/{svs.name}")
+        print(f"  {marker}[{status}] [{mpp_status}] {svs.parent.name}/{svs.name}")
 
     if args.list:
+        mpp_todo = [(s, o) for s, o in candidates if is_processed(o) and needs_mpp_run(s, o)]
         print(f"\n{len(todo)} slide(s) would be processed "
               f"({'force' if args.force else 'unprocessed only'}).")
+        print(f"{len(mpp_todo)} slide(s) need MPP-adjusted comparison run.")
         return 0
 
-    if not todo:
+    # ---- Phase 1: main pipeline (segmentation + assembly + morphometry) ----
+
+    if todo:
+        print(f"\nLoading model: {MODEL_PATH}")
+        if not MODEL_PATH.exists():
+            print(f"ERROR: model not found at {MODEL_PATH}", file=sys.stderr)
+            return 2
+        model = load_model(str(MODEL_PATH))
+
+        print(f"\nWill process {len(todo)} slide(s):")
+        for svs, _ in todo:
+            print(f"  - {svs.parent.name}/{svs.name}")
+
+        overall_t0 = time.time()
+        for i, (svs, out) in enumerate(todo, 1):
+            print(f"\n>>> Slide {i}/{len(todo)}")
+            try:
+                run_one(model, svs, out)
+            except Exception as e:
+                print(f"ERROR processing {svs}: {e}", file=sys.stderr)
+                import traceback
+                traceback.print_exc()
+
+        elapsed = (time.time() - overall_t0) / 60
+        print(f"\n{'='*70}")
+        print(f"Pipeline batch finished in {elapsed:.1f} min ({len(todo)} slide(s))")
+        print(f"{'='*70}")
+    else:
         print("\nAll discovered slides are already processed. "
               "Use --force to re-process.")
+
+    # ---- Phase 2: MPP-adjusted comparison run ----
+
+    if args.no_mpp:
         return 0
 
-    # Load model once and process each slide.
-    print(f"\nLoading model: {MODEL_PATH}")
-    if not MODEL_PATH.exists():
-        print(f"ERROR: model not found at {MODEL_PATH}", file=sys.stderr)
-        return 2
-    model = load_model(str(MODEL_PATH))
+    # Collect all processed slides that are missing the MPP run.
+    mpp_todo: list[tuple[Path, Path]] = []
+    for svs, out in candidates:
+        if is_processed(out) and needs_mpp_run(svs, out):
+            mpp_todo.append((svs, out))
 
-    print(f"\nWill process {len(todo)} slide(s):")
-    for svs, _ in todo:
-        print(f"  - {svs.parent.name}/{svs.name}")
+    if not mpp_todo:
+        if todo:
+            print("\nMPP-adjusted comparison: all slides already have it.")
+        return 0
 
-    overall_t0 = time.time()
-    for i, (svs, out) in enumerate(todo, 1):
-        print(f"\n>>> Slide {i}/{len(todo)}")
+    print(f"\n{'='*70}")
+    print(f"MPP-adjusted comparison run: {len(mpp_todo)} slide(s) to process")
+    print(f"{'='*70}")
+
+    # Import here to avoid loading torch twice if the main pipeline already did.
+    from viewer.rerun_with_mpp import rerun_inference
+
+    mpp_t0 = time.time()
+    for i, (svs, out) in enumerate(mpp_todo, 1):
+        print(f"\n>>> MPP rerun {i}/{len(mpp_todo)}: {svs.parent.name}/{svs.name}")
         try:
-            run_one(model, svs, out)
+            rerun_inference(out, MODEL_PATH, "mpp_adjusted", 0.25, "auto")
         except Exception as e:
-            print(f"ERROR processing {svs}: {e}", file=sys.stderr)
+            print(f"ERROR in MPP rerun for {svs}: {e}", file=sys.stderr)
             import traceback
             traceback.print_exc()
-            # Continue to the next slide rather than aborting the whole batch.
 
-    elapsed = (time.time() - overall_t0) / 60
-    print(f"\n{'='*70}")
-    print(f"Batch finished in {elapsed:.1f} min ({len(todo)} slide(s))")
-    print(f"{'='*70}")
+    mpp_elapsed = (time.time() - mpp_t0) / 60
+    print(f"\nMPP comparison batch finished in {mpp_elapsed:.1f} min "
+          f"({len(mpp_todo)} slide(s))")
     return 0
 
 

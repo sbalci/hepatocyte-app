@@ -42,7 +42,7 @@ If this is your first time setting up the QuPath project on a new machine, **rea
    from `Automate → Script editor → File → Open → Run`. The script installs
    `Extensions → Hepatocyte` in QuPath's menu bar. **Re-run after each QuPath
    restart** (the menu is per-session).
-2. **`Extensions → Hepatocyte → 1️⃣ Import slides from folder...`** — pick the
+2. **`Extensions → Hepatocyte → 1. Import slides from folder...`** — pick the
    folder containing your slides; the menu recursively finds every `.svs`,
    adds the new ones to the project, and sets the image type to brightfield
    H&E. Idempotent — re-run after extracting a new zip and only the new
@@ -53,10 +53,10 @@ If this is your first time setting up the QuPath project on a new machine, **rea
    shapes (wand, freehand), the model output is clipped to the actual shape,
    not just its bounding box. **Annotations smaller than 512×512 px are
    skipped** (one model patch is the minimum useful size).
-5. **`Extensions → Hepatocyte → 2️⃣ Run inference on selected annotations`** —
+5. **`Extensions → Hepatocyte → 2. Run inference on selected annotations`** —
    the menu runs the model on each selected annotation and imports the
    resulting polygons + per-class measurements + Excel report.
-6. **Settings (advanced)**: `Extensions → Hepatocyte → ⚙ Settings...` opens
+6. **Settings (advanced)**: `Extensions → Hepatocyte → Settings...` opens
    a dialog for the Python executable, inference script, model checkpoint,
    slides root, patch size, min ROI size, device. Settings persist in
    `<qupath_project>/config/hepatocyte_config.json`.

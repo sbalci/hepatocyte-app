@@ -7,11 +7,11 @@
  * Open > pick this script > Run). It installs a "Hepatocyte" submenu under
  * the Extensions menu with the following items:
  *
- *   1️⃣  Import slides from folder...
+ *   1. Import slides from folder...
  *           Pick a folder. Recursively find every .svs, add to the project,
  *           set image type to brightfield H&E. Idempotent.
  *
- *   2️⃣  Run inference on selected annotations
+ *   2. Run inference on selected annotations
  *           Run the segmentation model on every selected annotation. Same
  *           round-trip as the standalone hepatocyte_segment.groovy script:
  *           wand/polygon shapes are clipped, polygons are imported back as
@@ -21,9 +21,9 @@
  *
  *   ───
  *
- *   ⚙️  Settings...                  (advanced mode: paths + parameters)
+ *   Settings:️  Settings...                  (advanced mode: paths + parameters)
  *   🔄  Reset settings to defaults
- *   ❓  About / Help
+ *   About / Help
  *
  * Settings are persisted to <qupath_project>/config/hepatocyte_config.json
  * via QuPath's bundled GsonTools, so they survive QuPath restarts (you only
@@ -84,6 +84,20 @@ import java.util.UUID
 import java.util.stream.Collectors
 
 // =====================================================================
+// Class names the model emits as predictions. Annotations with one of
+// these PathClasses are MODEL OUTPUT, not user-drawn ROIs, and should
+// never be fed back into inference. Anything else (including null,
+// "Tissue", or any user-defined class) is a candidate for inference.
+// =====================================================================
+final HEPATOCYTE_PREDICTION_CLASSES = [
+    "Balloon dystrophy",
+    "Mesenchymal",
+    "Non-nuclear",
+    "Normal",
+    "Steatosis",
+] as Set
+
+// =====================================================================
 // Default config — used on first run, persisted into the project's
 // config/hepatocyte_config.json after the first Settings save.
 // =====================================================================
@@ -100,7 +114,14 @@ class HepatocyteConfig {
     static int    minAreaPx    = 15
     static int    minRoiSize   = 512
     static String device       = "auto"   // "auto" | "cuda" | "cpu"
+    static double targetMpp    = 0.25     // model training MPP (40× ≈ 0.25, 20× ≈ 0.50)
     static boolean keepTempFiles = false
+
+    // Tissue detection (built-in QuPath SimpleTissueDetection2 plugin)
+    static int    tissueThreshold        = 220       // 0-255; higher = more aggressive
+    static double tissuePixelSizeMicrons = 20.0      // analysis pixel size; bigger = faster
+    static double tissueMinAreaMicrons   = 10000.0   // drop tissue islands smaller than this
+    static double tissueMaxHoleMicrons   = 1000000.0 // fill holes smaller than this
 
     // -------- Persistence ----------------------------------------------------
     // Config lives at <qupath_project>/config/hepatocyte_config.json so it
@@ -118,16 +139,21 @@ class HepatocyteConfig {
 
     static Map toMap() {
         return [
-            repo:         repo,
-            pythonExe:    pythonExe,
-            pyScript:     pyScript,
-            modelPath:    modelPath,
-            slidesRoot:   slidesRoot,
-            patchSize:    patchSize,
-            minAreaPx:    minAreaPx,
-            minRoiSize:   minRoiSize,
-            device:       device,
-            keepTempFiles: keepTempFiles,
+            repo:                   repo,
+            pythonExe:              pythonExe,
+            pyScript:               pyScript,
+            modelPath:              modelPath,
+            slidesRoot:             slidesRoot,
+            patchSize:              patchSize,
+            minAreaPx:              minAreaPx,
+            minRoiSize:             minRoiSize,
+            device:                 device,
+            targetMpp:              targetMpp,
+            keepTempFiles:          keepTempFiles,
+            tissueThreshold:        tissueThreshold,
+            tissuePixelSizeMicrons: tissuePixelSizeMicrons,
+            tissueMinAreaMicrons:   tissueMinAreaMicrons,
+            tissueMaxHoleMicrons:   tissueMaxHoleMicrons,
         ]
     }
 
@@ -145,7 +171,12 @@ class HepatocyteConfig {
             if (root.has("minAreaPx"))    minAreaPx    = root.get("minAreaPx").getAsInt()
             if (root.has("minRoiSize"))   minRoiSize   = root.get("minRoiSize").getAsInt()
             if (root.has("device"))       device       = root.get("device").getAsString()
+            if (root.has("targetMpp"))    targetMpp    = root.get("targetMpp").getAsDouble()
             if (root.has("keepTempFiles")) keepTempFiles = root.get("keepTempFiles").getAsBoolean()
+            if (root.has("tissueThreshold"))        tissueThreshold        = root.get("tissueThreshold").getAsInt()
+            if (root.has("tissuePixelSizeMicrons")) tissuePixelSizeMicrons = root.get("tissuePixelSizeMicrons").getAsDouble()
+            if (root.has("tissueMinAreaMicrons"))   tissueMinAreaMicrons   = root.get("tissueMinAreaMicrons").getAsDouble()
+            if (root.has("tissueMaxHoleMicrons"))   tissueMaxHoleMicrons   = root.get("tissueMaxHoleMicrons").getAsDouble()
             println "Loaded settings from ${f.absolutePath}"
         } catch (Throwable t) {
             println "WARNING: failed to read ${f.absolutePath}: ${t.message}"
@@ -177,7 +208,12 @@ class HepatocyteConfig {
         minAreaPx    = 15
         minRoiSize   = 512
         device       = "auto"
+        targetMpp    = 0.25
         keepTempFiles = false
+        tissueThreshold        = 220
+        tissuePixelSizeMicrons = 20.0
+        tissueMinAreaMicrons   = 10000.0
+        tissueMaxHoleMicrons   = 1000000.0
     }
 }
 
@@ -286,6 +322,19 @@ def importSlidesFromFolder() {
     }
     project.syncChanges()
 
+    // Force the GUI's project browser (the Image list panel on the left) to
+    // re-read the project file, otherwise newly added slides only appear
+    // after the user closes and reopens the project. Wrapped in
+    // Platform.runLater because UI updates must run on the JavaFX thread.
+    Platform.runLater {
+        try {
+            QuPathGUI.getInstance().refreshProject()
+        } catch (Throwable t) {
+            println "WARNING: refreshProject() failed: ${t.message}"
+            println "         Close and reopen the project to see the new slides."
+        }
+    }
+
     println ""
     println "=== Import summary ==="
     println "  .svs found:          ${files.size()}"
@@ -307,12 +356,12 @@ def importSlidesFromFolder() {
         (heErrors > 0 ? "H&E errors: ${heErrors}\n" : "") +
         "\nNew slides are now visible in the Image list panel on the left.\n" +
         "Next: open a slide, draw an annotation, then run\n" +
-        "\"2️⃣ Run inference on selected annotations\".")
+        "\"2. Run inference on selected annotations\".")
 }
 
 
 // =====================================================================
-// Step 2 — Run inference on selected annotations
+// Step 2 — Run inference on selected annotations (single slide, GUI)
 // =====================================================================
 
 def runInferenceFromMenu() {
@@ -331,18 +380,7 @@ def runInferenceFromMenu() {
         return
     }
 
-    // Validate paths from config.
-    def missing = []
-    if (!new File(HepatocyteConfig.pythonExe).exists()) missing << "Python executable: ${HepatocyteConfig.pythonExe}"
-    if (!new File(HepatocyteConfig.pyScript).exists())  missing << "Inference script: ${HepatocyteConfig.pyScript}"
-    if (!new File(HepatocyteConfig.modelPath).exists()) missing << "Model checkpoint: ${HepatocyteConfig.modelPath}"
-    if (!missing.isEmpty()) {
-        showError("Configured paths missing",
-            "The following configured paths do not exist on disk:\n\n" +
-            missing.join("\n") +
-            "\n\nUpdate them via Extensions > Hepatocyte > Settings...")
-        return
-    }
+    if (!validateConfiguredPaths()) return
 
     def slidePath = resolveSlidePath(imageData)
     if (slidePath == null) {
@@ -358,9 +396,447 @@ def runInferenceFromMenu() {
     println "Model:  ${HepatocyteConfig.modelPath}"
     println "ROIs:   ${selected.size()} selected"
 
-    // Build the request map. Filter small annotations up front.
+    def result = processSlideAnnotations(imageData, selected, slidePath)
+
+    if (result.error) {
+        showError("Inference failed", result.error)
+        return
+    }
+    if (result.skippedSmall == selected.size()) {
+        showError("All annotations too small",
+            "All ${selected.size()} selected annotation(s) are smaller than\n" +
+            "${HepatocyteConfig.minRoiSize}x${HepatocyteConfig.minRoiSize} px (one model patch).\n" +
+            "Draw a larger annotation and re-run.")
+        return
+    }
+
+    // Live image: refresh the hierarchy in the GUI.
+    QP.fireHierarchyUpdate()
+
+    showInfo("Inference complete",
+        "${result.imported} polygon(s) added to the hierarchy.\n" +
+        "Per-class counts visible in the Annotations table.\n" +
+        (result.reportRel ? "\nExcel report:\n${result.reportRel}\n(under your QuPath project folder)" : ""))
+}
+
+
+// =====================================================================
+// Step 3 — Run inference on the whole project (unlabelled annotations)
+// =====================================================================
+
+def runInferenceWholeProject() {
+    def project = QP.getProject()
+    if (project == null) {
+        showError("No project is open",
+            "Open the QuPath project first via File > Project > Open project...")
+        return
+    }
+    if (!validateConfiguredPaths()) return
+
+    def imageList = project.getImageList()
+    if (imageList.isEmpty()) {
+        showInfo("Empty project", "This project has no images. Use 1. Import slides... first.")
+        return
+    }
+
+    println ""
+    println "=== Scanning project for unlabelled annotations ==="
+
+    // Phase 1: scan every entry for unlabelled, unprocessed, large-enough annotations.
+    // We hold on to the (entry, imgData, annotations) tuples so we don't have to
+    // re-readImageData() in phase 2.
+    def workItems = []   // each: [entry, imgData, annotations]
+    int totalAnnotations = 0
+    int alreadyProcessed = 0
+    int tooSmall = 0
+
+    for (def entry : imageList) {
+        def imgData
+        try {
+            imgData = entry.readImageData()
+        } catch (Throwable t) {
+            println "  ${entry.getImageName()}: failed to read image data — ${t.message}"
+            continue
+        }
+        def hierarchy = imgData.getHierarchy()
+        def candidates = []
+        for (def ann : hierarchy.getAnnotationObjects()) {
+            if (!isInferenceCandidate(ann)) continue
+            // Skip already-processed annotations (idempotent re-runs).
+            if (ann.measurements.containsKey("Hepatocyte: total")) {
+                alreadyProcessed++
+                continue
+            }
+            // Skip too-small annotations up front.
+            def roi = ann.getROI()
+            if ((int) Math.ceil(roi.getBoundsWidth()) < HepatocyteConfig.minRoiSize ||
+                (int) Math.ceil(roi.getBoundsHeight()) < HepatocyteConfig.minRoiSize) {
+                tooSmall++
+                continue
+            }
+            candidates << ann
+        }
+        if (!candidates.isEmpty()) {
+            workItems << [entry: entry, imgData: imgData, annotations: candidates]
+            totalAnnotations += candidates.size()
+        }
+    }
+
+    if (workItems.isEmpty()) {
+        showInfo("Nothing to do",
+            "Scanned ${imageList.size()} image(s).\n\n" +
+            "Found 0 unlabelled, unprocessed annotation(s) above the minimum size.\n\n" +
+            "Already-processed annotations: ${alreadyProcessed}\n" +
+            "Too-small annotations: ${tooSmall}\n\n" +
+            "To process new slides, draw an annotation (any tool) and re-run this menu item.")
+        return
+    }
+
+    def msg = new StringBuilder()
+    msg << "Scanned ${imageList.size()} image(s).\n\n"
+    msg << "Will process ${totalAnnotations} unlabelled annotation(s) across ${workItems.size()} slide(s).\n\n"
+    if (alreadyProcessed > 0) msg << "Skipping ${alreadyProcessed} already-processed annotation(s).\n"
+    if (tooSmall > 0)         msg << "Skipping ${tooSmall} too-small annotation(s).\n"
+    msg << "\nPython will be invoked once per slide.\n"
+    msg << "Estimated runtime: ~10-30 sec per slide (GPU).\n\n"
+    msg << "Continue?"
+    if (!Dialogs.showConfirmDialog("Whole-project inference", msg.toString())) {
+        println "Cancelled."
+        return
+    }
+
+    println ""
+    println "=== Processing ${workItems.size()} slide(s) ==="
+    long batchStart = System.currentTimeMillis()
+    int processedSlides = 0
+    int processedAnnotations = 0
+    int totalPolygons = 0
+    int errorSlides = 0
+    def successfulEntries = [] as Set
+
+    for (int i = 0; i < workItems.size(); i++) {
+        def item = workItems[i]
+        def entry = item.entry
+        def imgData = item.imgData
+        def annotations = item.annotations
+
+        println ""
+        println "[${i + 1}/${workItems.size()}] ${entry.getImageName()}: ${annotations.size()} annotation(s)"
+
+        try {
+            def slidePath = resolveSlidePath(imgData)
+            if (slidePath == null) {
+                println "  ERROR: could not resolve slide path"
+                errorSlides++
+                continue
+            }
+            def result = processSlideAnnotations(imgData, annotations, slidePath)
+            if (result.error) {
+                println "  ERROR: ${result.error}"
+                errorSlides++
+                continue
+            }
+            // Persist the modified imageData back to the project entry.
+            entry.saveImageData(imgData)
+            successfulEntries << entry
+            processedSlides++
+            processedAnnotations += annotations.size()
+            totalPolygons += result.imported
+            println "  → ${result.imported} polygon(s)"
+        } catch (Throwable t) {
+            println "  ERROR: ${t.message}"
+            errorSlides++
+        }
+    }
+
+    project.syncChanges()
+    refreshGuiAfterBatch(successfulEntries)
+
+    double elapsed = (System.currentTimeMillis() - batchStart) / 1000.0
+    println ""
+    println "=== Batch summary ==="
+    println "Slides processed:    ${processedSlides}/${workItems.size()}"
+    println "Annotations:         ${processedAnnotations}"
+    println "Polygons generated:  ${totalPolygons}"
+    println "Errors:              ${errorSlides}"
+    println "Elapsed:             ${(int) elapsed}s"
+
+    showInfo("Whole-project inference complete",
+        "Processed ${processedSlides} slide(s), ${processedAnnotations} annotation(s).\n\n" +
+        "Generated ${totalPolygons} polygon(s) total.\n" +
+        (errorSlides > 0 ? "Errors: ${errorSlides}\n" : "") +
+        "Elapsed: ${(int) elapsed}s\n\n" +
+        "Per-slide Excel reports under <project>/reports/<slide>/.\n" +
+        "Open any image to see its new annotations.")
+}
+
+
+// =====================================================================
+// Step 4 / 5 — Auto-detect tissue (built-in QuPath plugin)
+// =====================================================================
+//
+// Uses qupath.imagej.detect.tissue.SimpleTissueDetection2 — the canonical
+// QuPath tissue detector. Parameters are exposed via the Settings dialog.
+// Detected tissue annotations get the PathClass "Tissue", which means they
+// are picked up by `3. Run inference on whole project` automatically.
+//
+// Workflow:
+//   4. Auto-detect tissue (current slide)        — runs on the displayed image
+//   5. Auto-detect tissue (whole project)        — runs on every image in the project
+
+/**
+ * Compute the effective minimum tissue area for SimpleTissueDetection2.
+ *
+ * The user-configured `tissueMinAreaMicrons` is treated as a *floor*; we
+ * raise it (per-slide) so the detector never produces tissue islands smaller
+ * than one model patch. This prevents the auto-detected tissue list from
+ * containing regions that the inference step would just skip anyway.
+ *
+ * Per-slide minimum:
+ *   minRoiSidePx (e.g. 512) * slideMpp (e.g. 0.25 μm/px on 40×) = 128 μm
+ *   minArea = 128² = 16384 μm²    (40×)
+ *   minArea = 256² = 65536 μm²    (20×)
+ *
+ * If the slide has no MPP metadata we fall back to the configured value.
+ */
+def effectiveTissueMinAreaMicrons(imgData) {
+    double configured = HepatocyteConfig.tissueMinAreaMicrons
+    try {
+        def cal = imgData.getServer().getPixelCalibration()
+        double mpp = cal.getAveragedPixelSizeMicrons()
+        if (mpp > 0) {
+            double sideMicrons = HepatocyteConfig.minRoiSize * mpp
+            double computed = sideMicrons * sideMicrons
+            return Math.max(configured, computed)
+        }
+    } catch (Throwable t) {
+        // fall through
+    }
+    return configured
+}
+
+def tissueDetectionParamsJson(imgData) {
+    // SimpleTissueDetection2 expects a JSON string with these keys.
+    double minArea = effectiveTissueMinAreaMicrons(imgData)
+    return "{\"threshold\": ${HepatocyteConfig.tissueThreshold}, " +
+           "\"requestedPixelSizeMicrons\": ${HepatocyteConfig.tissuePixelSizeMicrons}, " +
+           "\"minAreaMicrons\": ${minArea}, " +
+           "\"maxHoleAreaMicrons\": ${HepatocyteConfig.tissueMaxHoleMicrons}, " +
+           "\"darkBackground\": false, " +
+           "\"smoothImage\": true, " +
+           "\"medianCleanup\": true, " +
+           "\"dilateBoundaries\": false, " +
+           "\"smoothCoordinates\": true, " +
+           "\"excludeOnBoundary\": false, " +
+           "\"singleAnnotation\": false}"
+}
+
+def classifyTissueAnnotations(annotations) {
+    // Assign the "Tissue" PathClass to the given annotations so the inference
+    // filter picks them up. Caller is responsible for passing only the
+    // newly-created annotations (NOT pre-existing user-drawn ones).
+    def tissueClass
+    try {
+        // QuPath 0.5+ canonical API
+        tissueClass = qupath.lib.objects.classes.PathClass.fromString("Tissue")
+    } catch (Throwable t) {
+        // Older QuPath (<0.5) — fall back to PathClassFactory if present.
+        tissueClass = qupath.lib.objects.classes.PathClassFactory.getPathClass("Tissue")
+    }
+    int n = 0
+    for (def ann : annotations) {
+        if (ann.getROI() == null)
+            continue
+        if (ann.getPathClass() == null) {
+            ann.setPathClass(tissueClass)
+            n++
+        }
+    }
+    return n
+}
+
+def detectTissueCurrentSlide() {
+    def imageData = QP.getCurrentImageData()
+    if (imageData == null) {
+        showError("No image is open",
+            "Open a slide from the Image list panel before running tissue detection.")
+        return
+    }
+    double effectiveMinArea = effectiveTissueMinAreaMicrons(imageData)
+    println ""
+    println "=== Detecting tissue (current slide) ==="
+    println "Image: ${imageData.getServer().getMetadata().getName()}"
+    println "Params: threshold=${HepatocyteConfig.tissueThreshold}, " +
+            "pixelSize=${HepatocyteConfig.tissuePixelSizeMicrons}um, " +
+            "minArea=${effectiveMinArea}um^2 (>= one ${HepatocyteConfig.minRoiSize}px patch)"
+
+    // Snapshot existing annotations BEFORE the plugin runs. SimpleTissueDetection2
+    // calls clearAllObjects() on its parent, so anything the user already drew
+    // (or any prior tissue run) gets wiped. We restore them after.
+    def hierarchy = imageData.getHierarchy()
+    def existingAnnotations = new ArrayList(hierarchy.getAnnotationObjects())
+    def existingSet = existingAnnotations as Set
+
+    try {
+        QPEx.runPlugin('qupath.imagej.detect.tissue.SimpleTissueDetection2',
+                       imageData, tissueDetectionParamsJson(imageData))
+    } catch (Throwable t) {
+        showError("Tissue detection failed", t.message)
+        return
+    }
+
+    def afterAnnotations = new ArrayList(hierarchy.getAnnotationObjects())
+    def afterSet = afterAnnotations as Set
+    def newAnnotations = afterAnnotations.findAll { !existingSet.contains(it) }
+    def deletedAnnotations = existingAnnotations.findAll { !afterSet.contains(it) }
+
+    int restored = 0
+    if (!deletedAnnotations.isEmpty()) {
+        hierarchy.addObjects(deletedAnnotations)
+        restored = deletedAnnotations.size()
+    }
+
+    int newCount = newAnnotations.size()
+    int classified = classifyTissueAnnotations(newAnnotations)
+    QP.fireHierarchyUpdate()
+
+    println "Created ${newCount} new tissue annotation(s), classified ${classified} as 'Tissue'" +
+            (restored > 0 ? ", restored ${restored} pre-existing annotation(s)" : "")
+    showInfo("Tissue detection complete",
+        "Created ${newCount} tissue annotation(s) >= one model patch.\n" +
+        "Classified ${classified} as 'Tissue'.\n" +
+        (restored > 0 ? "Restored ${restored} pre-existing annotation(s).\n" : "") +
+        "\nNext step: run\n" +
+        "Extensions > Hepatocyte > 3. Run inference on whole project\n" +
+        "to feed these regions through the segmentation model.")
+}
+
+def detectTissueWholeProject() {
+    def project = QP.getProject()
+    if (project == null) {
+        showError("No project is open",
+            "Open the QuPath project first via File > Project > Open project...")
+        return
+    }
+    def imageList = project.getImageList()
+    if (imageList.isEmpty()) {
+        showInfo("Empty project", "This project has no images. Use 1. Import slides... first.")
+        return
+    }
+
+    if (!Dialogs.showConfirmDialog("Auto-detect tissue (whole project)",
+            "Run tissue detection on all ${imageList.size()} image(s) in this project?\n\n" +
+            "Each image is processed by SimpleTissueDetection2 and the resulting\n" +
+            "annotations get the 'Tissue' PathClass.\n\n" +
+            "This is idempotent at the per-image level: re-running will create\n" +
+            "additional 'Tissue' annotations if you've already run it. Use the\n" +
+            "Annotations panel to delete duplicates if needed.\n\n" +
+            "Continue?")) {
+        println "Cancelled."
+        return
+    }
+
+    println ""
+    println "=== Detecting tissue (whole project) ==="
+    println "Params: threshold=${HepatocyteConfig.tissueThreshold}, " +
+            "pixelSize=${HepatocyteConfig.tissuePixelSizeMicrons}um, " +
+            "minArea floor=${HepatocyteConfig.tissueMinAreaMicrons}um^2 " +
+            "(per-slide minimum >= one ${HepatocyteConfig.minRoiSize}px patch)"
+
+    long t0 = System.currentTimeMillis()
+    int processed = 0
+    int totalNew = 0
+    int totalRestored = 0
+    int errorCount = 0
+    def successfulEntries = [] as Set
+
+    for (int i = 0; i < imageList.size(); i++) {
+        def entry = imageList[i]
+        println ""
+        println "[${i + 1}/${imageList.size()}] ${entry.getImageName()}"
+        try {
+            def imgData = entry.readImageData()
+            // SimpleTissueDetection2 needs the QP "current" context to be set.
+            QPEx.setBatchProjectAndImage(project, imgData)
+            // Recompute the param JSON per slide so the minArea floor uses
+            // this slide's MPP (40x and 20x slides need different floors).
+            def paramJson = tissueDetectionParamsJson(imgData)
+            double effMin = effectiveTissueMinAreaMicrons(imgData)
+
+            // Snapshot existing annotations BEFORE the plugin runs — it calls
+            // clearAllObjects() and would otherwise destroy user-drawn ROIs
+            // and any prior 'Tissue' annotations.
+            def hierarchy = imgData.getHierarchy()
+            def existingAnnotations = new ArrayList(hierarchy.getAnnotationObjects())
+            def existingSet = existingAnnotations as Set
+
+            QPEx.runPlugin('qupath.imagej.detect.tissue.SimpleTissueDetection2',
+                           imgData, paramJson)
+
+            def afterAnnotations = new ArrayList(hierarchy.getAnnotationObjects())
+            def afterSet = afterAnnotations as Set
+            def newAnnotations = afterAnnotations.findAll { !existingSet.contains(it) }
+            def deletedAnnotations = existingAnnotations.findAll { !afterSet.contains(it) }
+
+            int restored = 0
+            if (!deletedAnnotations.isEmpty()) {
+                hierarchy.addObjects(deletedAnnotations)
+                restored = deletedAnnotations.size()
+            }
+
+            int newCount = newAnnotations.size()
+            int classified = classifyTissueAnnotations(newAnnotations)
+            entry.saveImageData(imgData)
+            successfulEntries << entry
+            processed++
+            totalNew += newCount
+            totalRestored += restored
+            println "  -> ${newCount} new tissue annotation(s) (minArea=${effMin}um^2), " +
+                    "${classified} classified" +
+                    (restored > 0 ? ", ${restored} pre-existing restored" : "")
+        } catch (Throwable t) {
+            println "  ERROR: ${t.message}"
+            errorCount++
+        }
+    }
+    project.syncChanges()
+    refreshGuiAfterBatch(successfulEntries)
+
+    double elapsed = (System.currentTimeMillis() - t0) / 1000.0
+    println ""
+    println "=== Tissue-detection batch summary ==="
+    println "Slides processed:     ${processed}/${imageList.size()}"
+    println "New tissue regions:   ${totalNew}"
+    if (totalRestored > 0)
+        println "Restored annotations: ${totalRestored}"
+    println "Errors:               ${errorCount}"
+    println "Elapsed:              ${(int) elapsed}s"
+
+    showInfo("Tissue detection complete",
+        "Processed ${processed} slide(s).\n" +
+        "Created ${totalNew} new tissue annotation(s) total.\n" +
+        (totalRestored > 0 ? "Restored ${totalRestored} pre-existing annotation(s).\n" : "") +
+        (errorCount > 0 ? "Errors: ${errorCount}\n" : "") +
+        "Elapsed: ${(int) elapsed}s\n\n" +
+        "Next step: run\n" +
+        "Extensions > Hepatocyte > 3. Run inference on whole project\n" +
+        "to feed every tissue region through the segmentation model.")
+}
+
+
+// =====================================================================
+// Shared inference helper — used by both per-slide and whole-project items.
+// Pure logic, no GUI calls. Returns a result map:
+//   [imported: <int>, error: <String|null>, skippedSmall: <int>, reportRel: <String|null>]
+// =====================================================================
+
+def processSlideAnnotations(imageData, annotations, String slidePath) {
+    def result = [imported: 0, error: null, skippedSmall: 0, reportRel: null]
+
+    // Filter small annotations defensively. The whole-project caller already
+    // pre-filtered, but the per-slide caller passes the user's selection raw.
     def wktWriter = new WKTWriter()
-    def rawRois = selected.collect { ann ->
+    def rawRois = annotations.collect { ann ->
         def roi = ann.getROI()
         def shapeWkt = null
         try {
@@ -376,40 +852,40 @@ def runInferenceFromMenu() {
             w:         (int) Math.ceil(roi.getBoundsWidth()),
             h:         (int) Math.ceil(roi.getBoundsHeight()),
             shape_wkt: shapeWkt,
+            ann:       ann,
         ]
     }
-
     def rois = []
-    int skippedSmall = 0
     rawRois.each { r ->
         if (r.w < HepatocyteConfig.minRoiSize || r.h < HepatocyteConfig.minRoiSize) {
             println "  SKIP small annotation: ${r.w}x${r.h} (minimum is " +
                     "${HepatocyteConfig.minRoiSize}x${HepatocyteConfig.minRoiSize})"
-            skippedSmall++
+            result.skippedSmall++
             return
         }
         rois << r
     }
     if (rois.isEmpty()) {
-        showError("All annotations too small",
-            "All ${rawRois.size()} selected annotation(s) are smaller than\n" +
-            "${HepatocyteConfig.minRoiSize}x${HepatocyteConfig.minRoiSize} px (one model patch).\n" +
-            "Draw a larger annotation and re-run.")
-        return
+        return result  // nothing to send to Python; caller decides whether to error
     }
     rois.eachWithIndex { r, i ->
         def shapeNote = r.shape_wkt != null ? "shape" : "bbox-only"
         println "  roi ${i + 1}: (${r.x},${r.y}) ${r.w}x${r.h} (${shapeNote})"
     }
 
+    // Build request — strip the local-only `ann` field before serialization.
+    def requestRois = rois.collect { r ->
+        [id: r.id, x: r.x, y: r.y, w: r.w, h: r.h, shape_wkt: r.shape_wkt]
+    }
     def request = [
         slide_path:   slidePath,
         model_path:   HepatocyteConfig.modelPath,
-        rois:         rois,
+        rois:         requestRois,
         patch_size:   HepatocyteConfig.patchSize,
         min_area:     HepatocyteConfig.minAreaPx,
         min_roi_size: HepatocyteConfig.minRoiSize,
         device:       HepatocyteConfig.device,
+        target_mpp:   HepatocyteConfig.targetMpp,
     ]
 
     // Temp + report file locations under the open project.
@@ -427,9 +903,7 @@ def runInferenceFromMenu() {
     def requestFile = new File(tempDir, "hepatocyte_request_${runId}.json")
     def outputFile  = new File(tempDir, "hepatocyte_result_${runId}.geojson")
 
-    // Excel report at <project>/reports/<slide>/<timestamp>_<runId>.xlsx
     def reportFile = null
-    def reportRel = null
     if (projectDir != null) {
         def slideStem = imageData.getServer().getMetadata().getName() ?: "unknown_slide"
         def dot = slideStem.lastIndexOf('.')
@@ -439,14 +913,13 @@ def runInferenceFromMenu() {
         def reportsDir = new File(new File(projectDir, "reports"), slideStem)
         reportsDir.mkdirs()
         reportFile = new File(reportsDir, "${stamp}_${runId}.xlsx")
-        reportRel = "reports/${slideStem}/${stamp}_${runId}.xlsx"
+        result.reportRel = "reports/${slideStem}/${stamp}_${runId}.xlsx"
         request.output_xlsx_path = reportFile.absolutePath
-        println "Excel report will be written to: ${reportRel}"
     }
 
     def gson = GsonTools.getInstance(true)
     requestFile.text = gson.toJson(request)
-    println "Wrote request: ${requestFile.absolutePath}"
+    println "  Wrote request: ${requestFile.absolutePath}"
 
     // Run Python.
     def cmd = [
@@ -455,42 +928,38 @@ def runInferenceFromMenu() {
         requestFile.absolutePath,
         outputFile.absolutePath,
     ]*.toString()
-    println "Running: ${cmd.join(' ')}"
 
     long t0 = System.currentTimeMillis()
     def proc
     try {
         proc = new ProcessBuilder(cmd).redirectErrorStream(true).start()
     } catch (Throwable t) {
-        showError("Failed to start Python", t.message)
-        return
+        result.error = "Failed to start Python: ${t.message}"
+        return result
     }
-    proc.inputStream.eachLine { line -> println "  [py] ${line}" }
+    proc.inputStream.eachLine { line -> println "    [py] ${line}" }
     int exit = proc.waitFor()
     double elapsed = (System.currentTimeMillis() - t0) / 1000.0
-    println "Python exited with code ${exit} after ${elapsed}s"
+    println "  Python exited with code ${exit} after ${elapsed}s"
 
     if (exit != 0) {
-        showError("Inference failed",
-            "Python exited with code ${exit}. See the script editor log for details.")
+        result.error = "Python exited with code ${exit}. See [py] lines above."
         if (!HepatocyteConfig.keepTempFiles) requestFile.delete()
-        return
+        return result
     }
     if (!outputFile.exists()) {
-        showError("No GeoJSON produced",
-            "Python reported success but ${outputFile.absolutePath} does not exist.")
-        return
+        result.error = "Python reported success but ${outputFile.absolutePath} does not exist."
+        return result
     }
 
-    // Parse and import.
+    // Parse and import into the hierarchy of the passed-in imageData.
     def importedObjects = []
     outputFile.withInputStream { is ->
         importedObjects = PathIO.readObjectsFromGeoJSON(is)
     }
-    println "Parsed ${importedObjects.size()} feature(s) from GeoJSON"
+    println "  Parsed ${importedObjects.size()} feature(s) from GeoJSON"
     if (!importedObjects.isEmpty()) {
         imageData.getHierarchy().addObjects(importedObjects)
-        QP.fireHierarchyUpdate()
     }
 
     // Per-class measurements on each parent ROI.
@@ -506,36 +975,104 @@ def runInferenceFromMenu() {
             countsPerRoi[entry.key] = perClass
         }
     }
-    selected.each { ann ->
-        def rid = ann.getID().toString()
-        def counts = countsPerRoi[rid] ?: [:]
+    rois.each { r ->
+        def counts = countsPerRoi[r.id] ?: [:]
         int total = 0
         counts.each { className, n ->
             def key = ("Hepatocyte: " + className).toString()
-            ann.measurements.put(key, (double) n)
+            r.ann.measurements.put(key, (double) n)
             total += (n as int)
         }
-        ann.measurements.put("Hepatocyte: total", (double) total)
+        r.ann.measurements.put("Hepatocyte: total", (double) total)
     }
 
-    // Cleanup temp files (preserve the Excel report — it's persistent).
     if (!HepatocyteConfig.keepTempFiles) {
         requestFile.delete()
         outputFile.delete()
     }
 
-    println "\nDONE. ${importedObjects.size()} polygon(s) added to the hierarchy."
-    println "Per-class counts in the Annotations table for each parent ROI."
-    if (reportFile != null && reportFile.exists()) {
-        println "Excel report: ${reportFile.absolutePath}"
-    }
+    result.imported = importedObjects.size()
+    return result
+}
 
-    showInfo("Inference complete",
-        "${importedObjects.size()} polygon(s) added to the hierarchy.\n" +
-        "Per-class counts visible in the Annotations table.\n" +
-        (reportFile != null && reportFile.exists()
-            ? "\nExcel report:\n${reportRel}\n(under your QuPath project folder)"
-            : ""))
+/**
+ * An annotation is a candidate for inference if it is NOT a model prediction
+ * and has a non-empty ROI. Model predictions are annotations whose PathClass
+ * is one of the hepatocyte class names emitted by the inference script.
+ *
+ * Returns true for:
+ *   - User-drawn unlabelled annotations (PathClass == null)
+ *   - Auto-detected tissue annotations (PathClass == "Tissue")
+ *   - Any other class the user might have manually applied
+ *
+ * Returns false for:
+ *   - Model prediction polygons (PathClass in HEPATOCYTE_PREDICTION_CLASSES)
+ *   - Annotations without an ROI
+ */
+def isInferenceCandidate(ann) {
+    if (ann == null) return false
+    if (ann.getROI() == null) return false
+    def cls = ann.getPathClass()
+    if (cls == null) return true
+    return !HEPATOCYTE_PREDICTION_CLASSES.contains(cls.toString())
+}
+
+/**
+ * Refresh the GUI after a batch operation that modified one or more project
+ * entries.
+ *
+ * Two things happen:
+ *   1. `QuPathGUI.refreshProject()` re-reads the project file so the Image
+ *      list panel reflects any new images / metadata.
+ *   2. If the currently-displayed image is one of the entries we modified
+ *      (`processedEntries`), re-open it via `openImageEntry` so the viewer
+ *      reloads from disk and shows the new annotations. Without this, the
+ *      displayed image keeps its stale in-memory hierarchy until the user
+ *      manually clicks another image and back.
+ *
+ * Wrapped in Platform.runLater because UI updates must run on the JavaFX
+ * thread (the batch loop typically runs on the script-executor thread).
+ */
+def refreshGuiAfterBatch(processedEntries) {
+    Platform.runLater {
+        try {
+            def gui = QuPathGUI.getInstance()
+            gui.refreshProject()
+
+            def displayed = gui.getImageData()
+            if (displayed != null && processedEntries != null && !processedEntries.isEmpty()) {
+                def project = gui.getProject()
+                if (project != null) {
+                    def displayedEntry = project.getEntry(displayed)
+                    if (displayedEntry != null && processedEntries.contains(displayedEntry)) {
+                        try {
+                            gui.openImageEntry(displayedEntry)
+                        } catch (Throwable t) {
+                            println "WARNING: failed to reload displayed image: ${t.message}"
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            println "WARNING: refreshProject() failed: ${t.message}"
+            println "         Click any image in the Image list panel to refresh."
+        }
+    }
+}
+
+def validateConfiguredPaths() {
+    def missing = []
+    if (!new File(HepatocyteConfig.pythonExe).exists()) missing << "Python executable: ${HepatocyteConfig.pythonExe}"
+    if (!new File(HepatocyteConfig.pyScript).exists())  missing << "Inference script: ${HepatocyteConfig.pyScript}"
+    if (!new File(HepatocyteConfig.modelPath).exists()) missing << "Model checkpoint: ${HepatocyteConfig.modelPath}"
+    if (!missing.isEmpty()) {
+        showError("Configured paths missing",
+            "The following configured paths do not exist on disk:\n\n" +
+            missing.join("\n") +
+            "\n\nUpdate them via Extensions > Hepatocyte > Settings...")
+        return false
+    }
+    return true
 }
 
 
@@ -612,11 +1149,34 @@ def showSettingsDialog() {
         deviceChoice.setValue(HepatocyteConfig.device)
         grid.add(deviceChoice, 1, row); row++
 
+        grid.add(new Label("Target MPP (μm/px) — for the 20× / 40× barrier"), 0, row)
+        def targetMppField = new TextField(HepatocyteConfig.targetMpp.toString())
+        grid.add(targetMppField, 1, row); row++
+
         grid.add(new Label("Keep temp files"), 0, row)
         def keepTempChoice = new ChoiceBox<String>()
         keepTempChoice.getItems().addAll("no", "yes")
         keepTempChoice.setValue(HepatocyteConfig.keepTempFiles ? "yes" : "no")
         grid.add(keepTempChoice, 1, row); row++
+
+        // ----- Tissue detection parameters -----
+        grid.add(new Label("─── Tissue auto-detection (4. / 5.) ───"), 0, row, 2, 1); row++
+
+        grid.add(new Label("Tissue threshold (0-255)"), 0, row)
+        def tissueThresholdField = new TextField(HepatocyteConfig.tissueThreshold.toString())
+        grid.add(tissueThresholdField, 1, row); row++
+
+        grid.add(new Label("Tissue analysis pixel size (μm)"), 0, row)
+        def tissuePixelSizeField = new TextField(HepatocyteConfig.tissuePixelSizeMicrons.toString())
+        grid.add(tissuePixelSizeField, 1, row); row++
+
+        grid.add(new Label("Tissue min area (μm²)"), 0, row)
+        def tissueMinAreaField = new TextField(HepatocyteConfig.tissueMinAreaMicrons.toString())
+        grid.add(tissueMinAreaField, 1, row); row++
+
+        grid.add(new Label("Tissue max hole area (μm²)"), 0, row)
+        def tissueMaxHoleField = new TextField(HepatocyteConfig.tissueMaxHoleMicrons.toString())
+        grid.add(tissueMaxHoleField, 1, row); row++
 
         dialog.getDialogPane().setContent(grid)
         dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL)
@@ -633,7 +1193,12 @@ def showSettingsDialog() {
                 HepatocyteConfig.minAreaPx  = Integer.parseInt(minAreaField.getText().trim())
                 HepatocyteConfig.minRoiSize = Integer.parseInt(minRoiField.getText().trim())
                 HepatocyteConfig.device     = deviceChoice.getValue()
+                HepatocyteConfig.targetMpp  = Double.parseDouble(targetMppField.getText().trim())
                 HepatocyteConfig.keepTempFiles = (keepTempChoice.getValue() == "yes")
+                HepatocyteConfig.tissueThreshold        = Integer.parseInt(tissueThresholdField.getText().trim())
+                HepatocyteConfig.tissuePixelSizeMicrons = Double.parseDouble(tissuePixelSizeField.getText().trim())
+                HepatocyteConfig.tissueMinAreaMicrons   = Double.parseDouble(tissueMinAreaField.getText().trim())
+                HepatocyteConfig.tissueMaxHoleMicrons   = Double.parseDouble(tissueMaxHoleField.getText().trim())
                 HepatocyteConfig.save()
                 println "Settings updated."
             } catch (Throwable t) {
@@ -657,9 +1222,9 @@ def showAbout() {
     showInfo("Hepatocyte menu — about",
         "Step-by-step QuPath workflow for the hepatocyte-app project.\n\n" +
         "Workflow:\n" +
-        "  1️⃣  Import slides from folder...\n" +
+        "  1. Import slides from folder...\n" +
         "        Recursively find .svs files, add to project, set H&E.\n" +
-        "  2️⃣  Run inference on selected annotations\n" +
+        "  2. Run inference on selected annotations\n" +
         "        Per-region inference with the segmentation model.\n" +
         "        Predictions appear as classified polygons inside your\n" +
         "        annotation. Per-class counts in the Annotations table.\n" +
@@ -749,27 +1314,41 @@ def installMenu() {
     def menu = gui.getMenu("Extensions>Hepatocyte", true)
     menu.getItems().clear()
 
-    def importItem = new MenuItem("1\u20E3  Import slides from folder...")
+    def importItem = new MenuItem("1. Import slides from folder...")
     importItem.setOnAction({ Platform.runLater { importSlidesFromFolder() } } as javafx.event.EventHandler)
     menu.getItems().add(importItem)
 
-    def runItem = new MenuItem("2\u20E3  Run inference on selected annotations")
+    def runItem = new MenuItem("2. Run inference on selected annotations")
     runItem.setOnAction({ Platform.runLater { runInferenceFromMenu() } } as javafx.event.EventHandler)
     menu.getItems().add(runItem)
 
+    def runProjectItem = new MenuItem("3. Run inference on whole project (unlabelled / tissue)")
+    runProjectItem.setOnAction({ Platform.runLater { runInferenceWholeProject() } } as javafx.event.EventHandler)
+    menu.getItems().add(runProjectItem)
+
     menu.getItems().add(new SeparatorMenuItem())
 
-    def settingsItem = new MenuItem("\u2699  Settings...")
+    def detectTissueItem = new MenuItem("4. Auto-detect tissue (current slide)")
+    detectTissueItem.setOnAction({ Platform.runLater { detectTissueCurrentSlide() } } as javafx.event.EventHandler)
+    menu.getItems().add(detectTissueItem)
+
+    def detectTissueProjectItem = new MenuItem("5. Auto-detect tissue (whole project)")
+    detectTissueProjectItem.setOnAction({ Platform.runLater { detectTissueWholeProject() } } as javafx.event.EventHandler)
+    menu.getItems().add(detectTissueProjectItem)
+
+    menu.getItems().add(new SeparatorMenuItem())
+
+    def settingsItem = new MenuItem("Settings...")
     settingsItem.setOnAction({ showSettingsDialog() } as javafx.event.EventHandler)
     menu.getItems().add(settingsItem)
 
-    def resetItem = new MenuItem("\u21BB  Reset settings to defaults")
+    def resetItem = new MenuItem("Reset settings to defaults")
     resetItem.setOnAction({ Platform.runLater { resetSettings() } } as javafx.event.EventHandler)
     menu.getItems().add(resetItem)
 
     menu.getItems().add(new SeparatorMenuItem())
 
-    def aboutItem = new MenuItem("\u2753  About / Help")
+    def aboutItem = new MenuItem("About / Help")
     aboutItem.setOnAction({ Platform.runLater { showAbout() } } as javafx.event.EventHandler)
     menu.getItems().add(aboutItem)
 }

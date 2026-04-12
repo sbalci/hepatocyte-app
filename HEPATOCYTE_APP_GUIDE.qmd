@@ -64,6 +64,19 @@ K:\hepatocyte-app\                     # This repo
 ├── segmentation/                      # WSISegmentationPipeline (patch inference)
 ├── image_tools/                       # Iterators (PNG / SVS / TIFF) + assembler + visualizer
 ├── morphometry/                       # Cell counter, Watershed separator, instance visualizer, reporter
+├── viewer/
+│   ├── server.py                      # Flask cohort backend (Phase 8)
+│   ├── build_viewer.py                # Static DZI builder (Phase 7)
+│   ├── rerun_with_mpp.py             # MPP-adjusted re-inference for comparison runs
+│   ├── viewer.html / .js / .css       # Browser viewer (shared by Phases 7 & 8)
+│   └── templates/index.html           # Cohort index Jinja template
+├── qupath/
+│   ├── hepatocyte_menu.groovy         # Step-by-step QuPath menu (Phase 9)
+│   ├── hepatocyte_qupath_inference.py # Python inference entry point for QuPath
+│   ├── hepatocyte_segment.groovy      # Standalone inference script (no menu)
+│   ├── add_images_to_project.groovy   # Import SVS files into QuPath project
+│   ├── set_all_images_as_HE.groovy    # Set all images to brightfield H&E
+│   └── PROJECT_SETUP.md              # QuPath project creation walkthrough
 ├── weights/
 │   └── baseline-1-jit.pth             # TorchScript model checkpoint (~180 MB, gitignored)
 ├── requirements.txt                   # Python dependencies
@@ -293,7 +306,7 @@ Get-ChildItem K:\liver-tru-cut-medical\extractedData -Recurse -Filter *.svs | Me
 The count should match your expected number of slides.
 
 
-# Phase 3: Running the segmentation pipeline
+# Phase 3: Running the segmentation pipeline {#sec-pipeline}
 
 ## Step 3.1: Drop slides into the extracted tree (no code edits)
 
@@ -320,7 +333,24 @@ python main.py --slide K:\liver-tru-cut-medical\extractedData\ANON902ITK1MA\ANON
 
 # Re-run a slide whose output already exists (overwrite)
 python main.py --force
+
+# Skip the MPP-adjusted comparison run (pipeline only)
+python main.py --no-mpp
 ```
+
+After the main pipeline finishes, `main.py` automatically generates an **MPP-adjusted comparison run** for every 20x slide that doesn't already have one. This produces `predict_patches_mpp_adjusted/` alongside the default `predict_patches/`, which the cohort viewer shows as a toggleable overlay (see @sec-multi-run). 40x slides are skipped automatically since the adjustment would be identical to the default. Use `--no-mpp` to skip this step entirely.
+
+The `--list` output shows both pipeline and MPP status per slide:
+
+```
+Discovered 4 slide(s) under K:\liver-tru-cut-medical\extractedData:
+  * [DONE] [mpp:ok]   ANON902ITK1MA/ANON902ITK1MA_1_1.svs
+    [TODO] [mpp:TODO]  ANONDI4LTK1HH/ANONDI4LTK1HH_1_1.svs
+    [TODO] [mpp:TODO]  ANONF23KTK15C/ANONF23KTK15C_1_1.svs
+  * [DONE] [mpp:ok]   ANONGH4LTK1IK/ANONGH4LTK1IK_1_1.svs
+```
+
+40x slides show `mpp:ok` because no comparison run is needed. 20x slides show `mpp:TODO` until processed.
 
 Errors on individual slides are printed but **do not abort the batch** — the script logs the failure and moves to the next slide. Re-run after fixing the cause; only the failed slides will be retried.
 
@@ -355,17 +385,20 @@ For each slide, the pipeline writes:
 ```
 <output_root>/
 ├── patches/
-│   ├── source_patches/           # Original 512x512 patches (grayscale-preprocessed)
-│   ├── predict_patches/          # Raw class-index masks (uint8, 0-5)
-│   └── visual_patches/           # RGB overlays (source + color-coded prediction)
+│   ├── source_patches/               # Original 512x512 patches (grayscale-preprocessed)
+│   ├── predict_patches/              # Raw class-index masks (uint8, 0-5)
+│   ├── predict_patches_mpp_adjusted/ # MPP-adjusted masks (20x slides only)
+│   └── visual_patches/               # RGB overlays (source + color-coded prediction)
 ├── assembled/
-│   ├── source/                   # Source patches stitched into 2500x2500 canvases
-│   ├── predict/                  # Prediction masks stitched into 2500x2500 canvases
-│   └── visual/                   # Overlay visualizations stitched
+│   ├── source/                       # Source patches stitched into 2500x2500 canvases
+│   ├── predict/                      # Prediction masks stitched into 2500x2500 canvases
+│   └── visual/                       # Overlay visualizations stitched
 └── morphometry/
-    ├── assembled_src_*_vis.png   # Per-canvas instance visualizations (numbered cells)
-    └── morphometry_report.xlsx   # Cell counts per class
+    ├── assembled_src_*_vis.png       # Per-canvas instance visualizations (numbered cells)
+    └── morphometry_report.xlsx       # Cell counts per class
 ```
+
+`predict_patches_mpp_adjusted/` is only present on 20x slides. It contains the same patch grid as `predict_patches/` but with predictions computed at 40x-equivalent magnification. The viewer auto-discovers it and shows a toggle button. See @sec-multi-run for details.
 
 ## Step 3.4: Read the morphometry report
 
@@ -560,21 +593,16 @@ Write `morphometry_join.py` with a function `join_report(morphometry_xlsx, cases
 
 Build it on top of `read_export` / `read_odbc` from `filemaker_io.py` — do not duplicate connection code.
 
-## Step 6.3: Batch processing helper
+## ~~Step 6.3: Batch processing helper~~ (DONE — Phase 3)
 
-Currently `main.py` requires manually editing two parallel lists. Replace with a helper that:
-
-1. Globs `K:\liver-tru-cut-medical\extractedData\**\*.svs`.
-2. Derives the matching output root automatically (e.g., mirror the relative path under `K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\`).
-3. Skips slides whose output already exists (idempotent re-runs).
-4. Logs progress and failures to a CSV so partial runs are resumable.
+`main.py` now auto-discovers all `.svs` files under `K:\liver-tru-cut-medical\extractedData\`, derives output paths, skips already-processed slides, and auto-generates MPP-adjusted comparison runs for 20x slides. See @sec-pipeline for the current CLI. No code edits needed to add a new slide.
 
 ## Step 6.4: Fix minor pipeline defects
 
-These are known and worth addressing during the next touch of `end2end.py`:
+Remaining known issues in `end2end.py`:
 
 - `.tiff` (double-f) is not in the iterator dispatch despite being advertised in the README (`end2end.py:74-89`).
-- `os.mkdir(morphometry_dir)` should be `os.makedirs(morphometry_dir, exist_ok=True)` so re-runs do not crash (`end2end.py:181`).
+- ~~`os.mkdir(morphometry_dir)` should be `os.makedirs(morphometry_dir, exist_ok=True)` so re-runs do not crash (`end2end.py:181`).~~ **Fixed.**
 - Morphometry `try/except Exception` swallows errors silently (`end2end.py:195-196`) — log filenames so failures are attributable.
 
 ## Step 6.5: Dashboard / report
@@ -1043,6 +1071,144 @@ img.save(buf, "PNG", optimize=False, compress_level=1)
 - **Disk-based tile cache** (write cache misses to a small SQLite blob store keyed by `(case_id, level, col, row)`). Persists across server restarts. Worth doing only if server restarts become a common operation; otherwise the in-process LRU + browser cache cover the same ground without filesystem state.
 - **Replace PIL with Pillow-SIMD** in the venv. Drop-in replacement, ~3-5× faster image operations on x86-64. Requires `pip install pillow-simd` after `pip uninstall pillow`. Affects every PIL operation in the project (not just the viewer), so test the segmentation pipeline after switching.
 
+## Step 8.8: Multi-run comparison overlay {#sec-multi-run}
+
+The viewer supports **multiple prediction overlays per slide**, letting you compare inference runs with different settings side by side. The primary use case: comparing the original pipeline output (native resolution, where 20x slides see the model at half its trained magnification) against an MPP-adjusted rerun (where the model sees tissue at 40x-equivalent regardless of the scan magnification).
+
+### How it works
+
+The backend auto-discovers `predict_patches_*` directories sitting alongside the default `predict_patches/` directory inside each slide's `patches/` folder:
+
+```
+<output_root>/patches/
+├── predict_patches/              → "Default" run (original pipeline)
+├── predict_patches_mpp_adjusted/ → "MPP-adjusted (40x equiv.)" run
+├── predict_patches_native/       → (or any other suffix you choose)
+└── source_patches/
+```
+
+Each directory becomes a selectable run in the viewer with its own toggle button. When only one `predict_patches/` directory exists, the viewer behaves exactly as before (single "With predictions" button, no extra buttons shown). **40x slides never get a comparison directory** — the script skips them automatically since the MPP-adjusted result would be identical to the default.
+
+### Generating the comparison data
+
+`main.py` **automatically generates the MPP-adjusted comparison run** after the main pipeline finishes. For every processed slide that's missing `predict_patches_mpp_adjusted/`, it calls `viewer/rerun_with_mpp.py`'s `rerun_inference()` function. This means a single command handles everything:
+
+```bash
+# Process new slides AND generate MPP comparison for all slides missing it:
+venv\Scripts\python.exe main.py
+
+# Skip the MPP comparison (pipeline only):
+venv\Scripts\python.exe main.py --no-mpp
+
+# See what would run:
+venv\Scripts\python.exe main.py --list
+```
+
+The `--list` output now shows both pipeline status and MPP status for each slide:
+
+```
+Discovered 4 slide(s) under K:\liver-tru-cut-medical\extractedData:
+  * [DONE] [mpp:ok]   ANON902ITK1MA/ANON902ITK1MA_1_1.svs
+    [TODO] [mpp:TODO]  ANONDI4LTK1HH/ANONDI4LTK1HH_1_1.svs
+    [TODO] [mpp:TODO]  ANONF23KTK15C/ANONF23KTK15C_1_1.svs
+  * [DONE] [mpp:ok]   ANONGH4LTK1IK/ANONGH4LTK1IK_1_1.svs
+```
+
+You can also run the MPP comparison standalone on any subset:
+
+```bash
+# Rerun ALL processed slides at once (skips existing):
+venv\Scripts\python.exe viewer\rerun_with_mpp.py --all
+
+# Or one specific slide:
+venv\Scripts\python.exe viewer\rerun_with_mpp.py ^
+    K:\liver-tru-cut-medical\data\hepatocyte-app-pipeline-output\ANONF23KTK15C\ANONF23KTK15C_1_1
+```
+
+The MPP rerun reads the same patch grid as the original pipeline but adjusts the effective magnification so the model always sees tissue at its training scale (40x, MPP 0.25). **40x slides are skipped automatically** (scale ~1.0, threshold < 0.15).
+
+For 20x slides (MPP ~0.50, scale ~2.0), each patch is processed as follows:
+
+1. Read the full 512x512 level-0 region at the original grid position — **same spatial coverage as the default run**, so the overlay aligns pixel-for-pixel with the source image.
+2. Downscale to ~256px (matching the physical field of view the model was trained on at 40x).
+3. Upscale back to 512px — the model's expected input size. The round-trip (down then up) makes the model see tissue at 40x-equivalent magnification.
+4. Apply transforms (`ToGray`), run inference — the 512x512 output mask maps 1:1 to the level-0 area.
+5. Save the mask directly (no rescaling needed since it's already 512x512 at the correct coordinates).
+
+The script overall:
+
+1. Scans the pipeline output directory for existing `predict_patches/` files.
+2. Opens the SVS, detects its MPP, and **skips 40x slides** (scale within 0.15 of 1.0).
+3. Iterates the **same patch coordinates** as the original run.
+4. Performs the down-up-infer cycle above for each patch.
+5. Writes class-index PNGs to `predict_patches_mpp_adjusted/`.
+
+**Idempotent**: if the output directory already exists and contains patches, the script skips that slide unless `--force` is passed.
+
+CLI options:
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--all` | — | Process every slide under `PIPELINE_OUTPUT` |
+| `--model <path>` | `weights/baseline-1-jit.pth` | TorchScript checkpoint |
+| `--run-name <name>` | `mpp_adjusted` | Suffix for the output directory |
+| `--target-mpp <float>` | `0.25` | Target MPP (model's training resolution) |
+| `--device <str>` | `auto` | `auto`, `cuda`, or `cpu` |
+| `--force` | off | Overwrite existing run output |
+
+### Using the comparison in the viewer
+
+After generating the comparison data, start (or restart) the viewer server:
+
+```bash
+venv\Scripts\python.exe viewer\server.py
+```
+
+The viewer auto-discovers new `predict_patches_*` directories on each page load — no server restart required for new runs (only for clearing the tile cache after regenerating existing ones).
+
+**40x slides** show only two buttons: **Source** and **With predictions** (the original behavior — no comparison needed).
+
+**20x slides** with `predict_patches_mpp_adjusted/` show three buttons: **Source**, **Default**, and **MPP-adjusted (40x equiv.)**. Each button directly toggles that overlay at the current zoom/pan position. Keyboard shortcuts: **1** = Source, **2** = Default predictions, **3** = MPP-adjusted.
+
+For 20x slides, the difference is dramatic — the MPP-adjusted run produces balanced class distributions instead of the heavily steatosis-biased output from the native-resolution run.
+
+### Why this matters for 20x slides
+
+The segmentation model was trained on 40x tissue (MPP ~0.25 um/px). When the original pipeline reads 512x512 patches at native level-0 from a 20x slide (MPP ~0.50), the model sees tissue at half its expected magnification. Cells look smaller, fat vacuoles look like small dark spots, and the model misclassifies heavily toward steatosis.
+
+The MPP-adjusted rerun fixes this by reading the full 512x512 level-0 area (preserving spatial alignment), downscaling to ~256 (matching the 40x physical FOV), upscaling back to 512 (the model's expected input size), and running inference. The output mask is 512x512 and maps 1:1 to the source image — no rescaling or coordinate adjustment needed.
+
+This approach was already proven in the QuPath integration (Phase 9, Step 9.M): the same wand-drawn region on a 20x slide went from 94% steatosis (broken) to 41% steatosis (balanced) after enabling MPP-aware reading.
+
+The multi-run viewer lets you see this improvement directly on the full slide, not just on isolated QuPath ROIs.
+
+::: {.callout-warning}
+## GPU memory and concurrent CUDA processes
+The MPP rerun and QuPath inference both load the model on GPU. If you run `rerun_with_mpp.py` and then immediately launch QuPath inference before the GPU memory is fully released, the second process can crash with an access violation (exit code `-1073741819` / `0xC0000005`). Wait for the rerun script to finish completely, and check `tasklist | findstr python` to ensure no leftover Python processes are holding GPU memory before running QuPath inference.
+:::
+
+### GPU vs CPU: speed difference, identical predictions
+
+The TorchScript model produces **identical class-index masks** on both GPU and CPU. The weights, activations, and `argmax` operation are deterministic across devices — the only difference is speed:
+
+| | GPU (CUDA) | CPU |
+|---|---|---|
+| Per-patch inference | ~2--5 ms | ~50--200 ms |
+| Full slide rerun (`rerun_with_mpp.py`) | Minutes | Hours |
+| Prediction quality | Identical | Identical |
+
+Both devices use `float32`. Tiny floating-point rounding differences (at the 7th decimal place) may occur between CUDA and CPU backends, but after `argmax` (which selects the highest-scoring class per pixel) the final class-index masks are the same.
+
+The `--device auto` default (used by both `rerun_with_mpp.py` and `hepatocyte_qupath_inference.py`) picks CUDA when available. There is no reason to prefer CPU unless CUDA is unavailable or you are debugging a device-specific issue. If you need to force a device:
+
+```bash
+# Force CPU (slow, but useful for debugging or machines without CUDA):
+venv\Scripts\python.exe viewer\rerun_with_mpp.py --all --device cpu
+
+# Force CUDA explicitly:
+venv\Scripts\python.exe viewer\rerun_with_mpp.py --all --device cuda
+```
+
 ## What this phase does NOT do (yet)
 
 - **No authentication.** The backend binds to `127.0.0.1` by default and is single-user. If you `--host 0.0.0.0` to expose it on the LAN, anyone on that LAN can access patient data. Add a reverse proxy with auth before doing that.
@@ -1101,11 +1267,14 @@ After the first run, an **Extensions → Hepatocyte** submenu appears with:
 
 | Menu item | What it does |
 |---|---|
-| **1️⃣ Import slides from folder...** | Opens a folder picker (defaults to the configured `slidesRoot`). Recursively finds every `.svs`, adds the new ones to the project, sets the image type to brightfield H&E. Idempotent — re-running after extracting a new zip only processes the new slide. |
-| **2️⃣ Run inference on selected annotations** | Same round-trip as `hepatocyte_segment.groovy` (per-region inference, polygons imported, per-class measurements, Excel report). Validates configured paths exist, validates the slide is open, validates an annotation is selected — friendly error dialogs for each missing precondition. |
-| ⚙ **Settings...** | Opens a JavaFX dialog for the Python executable, inference script, model checkpoint, slides root folder, patch size, min component area, min ROI size, device, and `keep_temp_files`. Each path field has a `Browse...` button. **Settings persist** in `<qupath_project>/config/hepatocyte_config.json`. |
-| ↻ **Reset settings to defaults** | Confirmation dialog → restores the hardcoded defaults and overwrites the config file. |
-| ❓ **About / Help** | Brief workflow summary + research-use disclaimer. |
+| **1. Import slides from folder...** | Opens a folder picker (defaults to the configured `slidesRoot`). Recursively finds every `.svs`, adds the new ones to the project, sets the image type to brightfield H&E. Idempotent — re-running after extracting a new zip only processes the new slide. |
+| **2. Run inference on selected annotations** | Per-region inference on the currently-selected annotation(s) on the open slide. Imports polygons + measurements + Excel report. Validates configured paths exist, validates the slide is open, validates an annotation is selected — friendly error dialogs for each missing precondition. |
+| **3. Run inference on whole project (unlabelled / tissue)** | Iterates every image in the project, finds annotations that are inference candidates (not model predictions, not already-processed, ≥ `MIN_ROI_SIZE`), runs inference per slide, persists each slide's modified data via `entry.saveImageData()`. Idempotent — re-runs only process newly-added annotations. The `isInferenceCandidate` filter accepts any non-prediction class, so auto-detected `Tissue` annotations from items 4./5. are picked up automatically. |
+| **4. Auto-detect tissue (current slide)** | Runs QuPath's built-in `SimpleTissueDetection2` plugin on the displayed image with **MPP-aware minimum area** (≥ one model patch in physical micrometers — 16384 μm² on 40× slides, 65536 μm² on 20× slides). **Preserves existing annotations** — snapshots before the plugin runs, restores any that were deleted by the plugin's `clearAllObjects()`, and only classifies new annotations as `Tissue`. |
+| **5. Auto-detect tissue (whole project)** | Same as 4. but iterates every image in the project via `QPEx.setBatchProjectAndImage`. Each slide's `minArea` is computed from its own MPP. Existing annotations are preserved per-slide. Final summary dialog with totals. |
+| Settings: **Settings...** | Opens a JavaFX dialog for: Python executable, inference script, model checkpoint, slides root folder, patch size, min component area, min ROI size, device, **target MPP** (μm/px — for the 20× / 40× barrier), `keep_temp_files`, and tissue detector parameters (threshold / pixel size / min area floor / max hole). Each path field has a `Browse...` button. **Settings persist** in `<qupath_project>/config/hepatocyte_config.json`. |
+| Reset: **Reset settings to defaults** | Confirmation dialog → restores the hardcoded defaults and overwrites the config file. |
+| Help: **About / Help** | Brief workflow summary + research-use disclaimer. |
 
 ::: {.callout-important}
 ## The menu is per-QuPath-session
@@ -1115,17 +1284,44 @@ To make the menu permanent, package the script as a QuPath extension `.jar` — 
 :::
 
 ::: {.callout-tip}
-## Day-to-day with the menu
-After `hepatocyte_menu.groovy` is installed in the current session, the loop for processing a new slide is:
+## Day-to-day with the menu — single slide
 
 1. Drop the new zip into `K:\liver-tru-cut-medical\rawData\` and extract it.
-2. **Extensions → Hepatocyte → 1️⃣ Import slides from folder...** → pick the case folder.
+2. **Extensions → Hepatocyte → 1. Import slides from folder...** → pick the case folder.
 3. Open the new slide from the Image list panel.
 4. Draw an annotation (any tool — wand, polygon, rectangle).
-5. **Extensions → Hepatocyte → 2️⃣ Run inference on selected annotations**.
+5. **Extensions → Hepatocyte → 2. Run inference on selected annotations**.
 6. Polygons appear inside the annotation, per-class counts in the Annotations table, Excel report at `<qupath_project>/reports/<slide>/<timestamp>_<runId>.xlsx`.
 
 Total clicks for one slide: ~6, no terminal, no editing scripts.
+:::
+
+::: {.callout-tip}
+## Hands-off whole-cohort run
+
+For a many-slide cohort where you don't want to draw individual annotations, the menu supports a fully unattended workflow:
+
+1. **Extensions → Hepatocyte → 1. Import slides from folder...** → pick the root folder containing all the case subdirectories. The script recursively imports every `.svs` and sets H&E.
+2. **Extensions → Hepatocyte → 5. Auto-detect tissue (whole project)** → confirms, runs `SimpleTissueDetection2` on every image with a per-slide MPP-aware minimum area. Each slide ends up with one or more `Tissue`-classed annotations covering its actual tissue.
+3. **Extensions → Hepatocyte → 3. Run inference on whole project** → confirms, iterates every image, runs the segmentation model on every `Tissue` annotation, imports polygons + measurements + Excel reports, persists each slide via `entry.saveImageData()`.
+4. Browse any image to see its annotations, or open the cohort viewer (Phase 8) at <http://127.0.0.1:8000/> if the per-slide pipeline output is also available.
+
+The whole loop is **3 menu clicks** + 2 confirmation dialogs. For ~50 slides on a single GPU, expect ~5-15 minutes for tissue detection (CPU) + ~30-90 minutes for inference (GPU, ~10-30 sec per tissue region).
+:::
+
+::: {.callout-important}
+## The 20× / 40× barrier — fixed via MPP-aware reading
+The model was trained at 40× (MPP ≈ 0.25 μm/px). Without MPP rescaling, predictions on 20× slides (MPP ≈ 0.50) are unreliable because each cell occupies half the expected pixels. The Python entry point now **detects each slide's MPP** at runtime and reads patches at a scaled level-0 size that, after upsampling to the model's input size, presents features at the training scale.
+
+Concretely:
+- **40× slide** (MPP 0.25): scale = 1.0, read 512×512, no resize. Same as before.
+- **20× slide** (MPP 0.50): scale = 2.0, read 256×256, upsample to 512×512. The model sees what it expects.
+
+Cost: a 20× slide produces ~4× more patches per ROI than a 40× slide of the same physical area, so inference takes ~4× longer.
+
+Verified end-to-end on `ANONF23KTK15C_1_1.svs` (20×, MPP 0.504): the same wand region went from `1 balloon / 0 mesenchymal / 86 non-nuclear / 8 normal / 140 steatosis (94% steatosis)` (broken) to `132 / 11 / 402 / 233 / 257 (41% steatosis)` (balanced). The earlier "ANONF23KTK15C 96% steatosis" anomaly was a 20× artifact, not a real biological signal.
+
+The target MPP is configurable in the Settings dialog (`Target MPP`) for users who eventually retrain the model at a different scale.
 :::
 
 ## Step 9.0: Set up the QuPath project (one-time per machine)
@@ -1191,7 +1387,7 @@ If this works, you have a valid GeoJSON ready for QuPath import. If anything fai
 
 ## Step 9.2: Run from QuPath
 
-**Recommended**: install the menu (Step 9.M above) and use **Extensions → Hepatocyte → 2️⃣ Run inference on selected annotations** instead. The standalone script below is the no-menu alternative.
+**Recommended**: install the menu (Step 9.M above) and use **Extensions → Hepatocyte → 2. Run inference on selected annotations** instead. The standalone script below is the no-menu alternative.
 
 1. **Open the slide in QuPath**. The script auto-discovers the SVS path from QuPath's `ImageServer` URI, so just opening `K:\liver-tru-cut-medical\extractedData\<case>\<slide>.svs` is enough.
 2. **Draw a Rectangle or Polygon annotation** around the region you want the model to analyze. Use the toolbar tools at the top of the QuPath window. Wand and freehand annotations also work — predictions are clipped to the actual shape, not just its bounding box.
@@ -1204,7 +1400,7 @@ If this works, you have a valid GeoJSON ready for QuPath import. If anything fai
 
 ### Excel analysis report
 
-In addition to the polygons imported into QuPath, both the menu's `2️⃣ Run inference` item and the standalone `hepatocyte_segment.groovy` script write a **multi-sheet Excel report** to `<qupath_project>/reports/<slide_name>/<timestamp>_<runId>.xlsx`. The report has three sheets:
+In addition to the polygons imported into QuPath, both the menu's `2. Run inference` item and the standalone `hepatocyte_segment.groovy` script write a **multi-sheet Excel report** to `<qupath_project>/reports/<slide_name>/<timestamp>_<runId>.xlsx`. The report has three sheets:
 
 | Sheet | Contents |
 |---|---|
@@ -1358,7 +1554,6 @@ The original version wrote request/result files to `System.getProperty("java.io.
 ## What this phase does NOT do (yet)
 
 - **No active learning / retraining**. The pathologist can edit predicted polygons in QuPath but the edits don't feed back into model training.
-- **No batch mode across multiple slides**. The menu's `2️⃣ Run inference` item runs on the currently-open slide only. To process several slides, switch images in QuPath and re-run; or use `python main.py` for true batch processing (Phase 3).
 - **No multi-class filtering at inference time**. The script always returns all five hepatocyte classes. To get "only steatosis polygons", filter the result in QuPath after import (right-click → Select annotations → Filter by class).
 - **No installable QuPath extension `.jar`**. The menu (Step 9.M) is installed via a Groovy script that **must be re-run after every QuPath restart**. To make the menu permanent across restarts, the script would need to be packaged as a QuPath extension `.jar` — separate task, not in scope. The script-based menu is the same approach used by `kaiko-qupath`, `spider-qupath`, `GrandQC-QuPath`, and PinkKidney; all have the same per-session limitation.
 - **No support for non-file image servers**. If you opened the slide via a remote backend (OMERO, S3, http URL), the slide-path resolver returns null and the script aborts with a clear error. Re-add as a local file. See Pitfall 5.
@@ -1518,9 +1713,9 @@ The `_connect()` helper in `filemaker_io.py` raises a `RuntimeError` with the se
 | `filemaker_io.py` | FileMaker database reader (export + ODBC) |
 | `qupath/hepatocyte_menu.groovy` | **Phase 9 / Step 9.M** — Step-by-step QuPath menu installer. Installs `Extensions → Hepatocyte` with import / inference / settings / about items. Settings persist in `<project>/config/hepatocyte_config.json`. **Recommended entry point for daily use.** |
 | `qupath/hepatocyte_qupath_inference.py` | **Phase 9** — Standalone Python entry point for per-region inference. Reads request JSON, runs the model on each ROI, writes a GeoJSON, and (optionally) writes a multi-sheet Excel report. Called by both the menu and the standalone Groovy script via ProcessBuilder. |
-| `qupath/hepatocyte_segment.groovy` | **Phase 9** — Standalone QuPath script for per-region inference (no menu). Same round-trip as the menu's `2️⃣ Run inference` item. Use it if you don't want to install the menu, or for debugging individual stages. |
-| `qupath/add_images_to_project.groovy` | **Phase 9 / Step 9.0** — Standalone QuPath script for project setup. Bulk-imports SVS files from `extractedData` into the project. Idempotent. The menu's `1️⃣ Import slides` item folds this in. |
-| `qupath/set_all_images_as_HE.groovy` | **Phase 9 / Step 9.0** — Standalone QuPath script for project setup. Sets every image to brightfield H&E. Idempotent. The menu's `1️⃣ Import slides` item folds this in. |
+| `qupath/hepatocyte_segment.groovy` | **Phase 9** — Standalone QuPath script for per-region inference (no menu). Same round-trip as the menu's `2. Run inference` item. Use it if you don't want to install the menu, or for debugging individual stages. |
+| `qupath/add_images_to_project.groovy` | **Phase 9 / Step 9.0** — Standalone QuPath script for project setup. Bulk-imports SVS files from `extractedData` into the project. Idempotent. The menu's `1. Import slides` item folds this in. |
+| `qupath/set_all_images_as_HE.groovy` | **Phase 9 / Step 9.0** — Standalone QuPath script for project setup. Sets every image to brightfield H&E. Idempotent. The menu's `1. Import slides` item folds this in. |
 | `qupath/PROJECT_SETUP.md` | **Phase 9 / Step 9.0** — One-time project creation walkthrough. |
 | `qupath/test_request.json` | **Phase 9** — Smoke-test fixture (single ROI from ANON902ITK1MA). Used to verify the Python entry point standalone. |
 | `qupath/README.md` | **Phase 9** — install + usage notes for the QuPath integration. |

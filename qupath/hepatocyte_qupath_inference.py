@@ -57,6 +57,7 @@ import torch
 import cv2
 import openslide
 import albumentations as A
+from PIL import Image
 from shapely import wkt as shapely_wkt
 from shapely.geometry import MultiPolygon as ShapelyMultiPolygon
 from shapely.geometry import Polygon as ShapelyPolygon
@@ -86,6 +87,13 @@ DEFAULT_TISSUE_STD = 10  # patches with std < this are skipped (treated as glass
 # inference on a mostly-padded input. Override with `min_roi_size` in the
 # request JSON. Defaults to one patch.
 DEFAULT_MIN_ROI_SIZE = DEFAULT_PATCH_SIZE
+# Target MPP — the slide pixel size the model was trained on. The pipeline
+# was originally built for 40× scans (MPP ~0.25 μm/px). On 20× slides
+# (MPP ~0.50) features appear half-size in pixel space, which the model
+# can't handle. The MPP-aware reader below detects the actual slide MPP and
+# reads scaled patches that, when upsampled, present features at the
+# expected pixel scale. Override with `target_mpp` in the request JSON.
+DEFAULT_TARGET_MPP = 0.25
 
 # Same preprocessing the batch pipeline applies before feeding patches to the model.
 TRANSFORMS = A.Compose([A.ToGray(p=1.0, method="weighted_average")])
@@ -177,6 +185,24 @@ def rasterize_shape_to_roi_mask(
     return mask
 
 
+def compute_mpp_scale(slide: openslide.OpenSlide, target_mpp: float) -> float:
+    """Return the read-time scale factor needed to make slide pixels match
+    the model's training MPP.
+
+    For a 40× slide (MPP ~0.25) with target_mpp=0.25 → scale = 1.0 (no change).
+    For a 20× slide (MPP ~0.50) with target_mpp=0.25 → scale = 2.0 (read half-
+    size patches at level 0 and upsample to model input size, so each cell
+    occupies the expected number of model-input pixels).
+    """
+    try:
+        slide_mpp = float(slide.properties.get("openslide.mpp-x", 0) or 0)
+    except (TypeError, ValueError):
+        slide_mpp = 0.0
+    if slide_mpp <= 0 or target_mpp <= 0:
+        return 1.0
+    return slide_mpp / target_mpp
+
+
 def run_roi(
     slide: openslide.OpenSlide,
     model: torch.jit.ScriptModule,
@@ -190,32 +216,58 @@ def run_roi(
     stride: int = DEFAULT_STRIDE,
     tissue_std: float = DEFAULT_TISSUE_STD,
     shape_mask: np.ndarray | None = None,
+    target_mpp: float = DEFAULT_TARGET_MPP,
 ) -> np.ndarray:
     """Run patch-based inference over an ROI and return a (roi_h, roi_w) class mask.
 
-    Patches are read at level 0 from openslide, preprocessed identically to the
-    batch pipeline (grayscale weighted-average), and passed through the model.
-    Glass patches (`std() < tissue_std`) are skipped and stay class 0.
+    MPP-aware: detects the slide's actual pixel size and reads scaled patches
+    so the model always sees features at its training scale. For a 40× slide
+    this is a no-op (scale=1, read 512×512, no resize). For a 20× slide
+    (scale=2) the function reads 256×256 regions at level 0 and upsamples
+    them to 512×512 before feeding to the model — features now appear at the
+    expected pixel scale and the model produces meaningful output.
+
+    Stride and the resulting class mask are in SLIDE-pixel coordinates so
+    downstream vectorization stays in slide coordinates. The mask cell at
+    (py, px) is the model's class prediction for that slide pixel.
 
     If `shape_mask` is provided (binary uint8, same dimensions as the ROI),
-    class predictions outside the shape are zeroed out at the end. This lets
-    the QuPath caller send a wand-drawn or polygon annotation and get
-    predictions clipped to the actual shape, not just its bounding box.
-    Patches that are entirely outside the shape mask are skipped to save
-    inference cost.
+    class predictions outside the shape are zeroed out at the end. Patches
+    entirely outside the shape mask are skipped to save inference cost.
     """
     mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
     patches_processed = 0
     patches_skipped_glass = 0
     patches_skipped_outside = 0
 
-    for py in range(0, roi_h, stride):
-        for px in range(0, roi_w, stride):
-            # Patch's slide-pixel rect inside the ROI.
-            ph_end = min(py + patch_size, roi_h)
-            pw_end = min(px + patch_size, roi_w)
+    # MPP-aware patch geometry:
+    #   - read_size: how many slide-level-0 pixels to read per patch
+    #   - effective_stride: how many slide-level-0 pixels to advance per step
+    # On a 40× slide both equal patch_size / stride. On a 20× slide they're
+    # halved so the model still receives a `patch_size`-sized input that
+    # represents the same physical area as a 40× patch.
+    scale = compute_mpp_scale(slide, target_mpp)
+    if scale <= 0:
+        scale = 1.0
+    read_size = max(1, int(round(patch_size / scale)))
+    effective_stride = max(1, int(round(stride / scale)))
+    needs_resize = read_size != patch_size
+    if needs_resize:
+        print(
+            f"    MPP scale: slide={slide.properties.get('openslide.mpp-x', '?')} "
+            f"target={target_mpp}, scale={scale:.3f} -> "
+            f"read {read_size}x{read_size}, stride {effective_stride}, "
+            f"resize -> {patch_size}x{patch_size}",
+            flush=True,
+        )
 
-            # Skip if this patch's region is entirely outside the shape mask.
+    for py in range(0, roi_h, effective_stride):
+        for px in range(0, roi_w, effective_stride):
+            # Patch's slide-pixel rect inside the ROI (in slide coords).
+            ph_end = min(py + read_size, roi_h)
+            pw_end = min(px + read_size, roi_w)
+
+            # Skip if this patch's slide region is entirely outside the shape mask.
             if shape_mask is not None:
                 if not shape_mask[py:ph_end, px:pw_end].any():
                     patches_skipped_outside += 1
@@ -224,8 +276,11 @@ def run_roi(
             slide_x = roi_x + px
             slide_y = roi_y + py
 
-            patch_pil = slide.read_region((slide_x, slide_y), 0, (patch_size, patch_size))
-            patch_rgb = np.array(patch_pil.convert("RGB"))
+            patch_pil = slide.read_region((slide_x, slide_y), 0, (read_size, read_size))
+            patch_pil = patch_pil.convert("RGB")
+            if needs_resize:
+                patch_pil = patch_pil.resize((patch_size, patch_size), Image.LANCZOS)
+            patch_rgb = np.array(patch_pil)
 
             if patch_rgb.std() < tissue_std:
                 patches_skipped_glass += 1
@@ -241,6 +296,14 @@ def run_roi(
             if out_np.ndim == 4:
                 out_np = out_np[0]
             patch_mask = postprocess_mask(out_np)
+
+            # If we resized the input up, the model output is at model-input
+            # resolution (patch_size). We need to downsample it back to slide
+            # pixel resolution (read_size) before placing into the ROI mask.
+            if needs_resize and patch_mask.shape != (read_size, read_size):
+                pm_pil = Image.fromarray(patch_mask, mode="L")
+                pm_pil = pm_pil.resize((read_size, read_size), Image.NEAREST)
+                patch_mask = np.asarray(pm_pil)
 
             ph, pw = patch_mask.shape
             place_h = min(ph, roi_h - py)
@@ -584,6 +647,7 @@ def main() -> int:
     min_area = int(request.get("min_area", DEFAULT_MIN_AREA_PX))
     tissue_std = float(request.get("tissue_std", DEFAULT_TISSUE_STD))
     min_roi_size = int(request.get("min_roi_size", patch_size))
+    target_mpp = float(request.get("target_mpp", DEFAULT_TARGET_MPP))
     device_spec = request.get("device", "auto")
     # Optional Excel report path. When set, write the summary report to this
     # location after inference completes (regardless of GeoJSON success).
@@ -606,6 +670,7 @@ def main() -> int:
     print(f"stride:       {stride}", flush=True)
     print(f"min_area:     {min_area} px²", flush=True)
     print(f"min_roi_size: {min_roi_size} px (smaller ROIs are skipped)", flush=True)
+    print(f"target_mpp:   {target_mpp} um/px (model training scale)", flush=True)
 
     device = resolve_device(device_spec)
     print(f"device:     {device}", flush=True)
@@ -670,7 +735,7 @@ def main() -> int:
             mask = run_roi(
                 slide, model, device, rx, ry, rw, rh,
                 patch_size=patch_size, stride=stride, tissue_std=tissue_std,
-                shape_mask=shape_mask,
+                shape_mask=shape_mask, target_mpp=target_mpp,
             )
             features, counts = mask_to_features(
                 mask,
@@ -726,6 +791,7 @@ def main() -> int:
                     "min_area": min_area,
                     "min_roi_size": min_roi_size,
                     "tissue_std": tissue_std,
+                    "target_mpp": target_mpp,
                     "device": str(device),
                     "total_polygons": total_features,
                     "rois_processed": len(all_counts),
