@@ -182,6 +182,42 @@ For each assembled canvas, touching or overlapping cell instances are separated 
 
 ---
 
+## 🧩 QuPath extension
+
+For pathologists who work in **QuPath** as their primary tool, this repo ships a
+dedicated QuPath 0.6+ extension that runs the same segmentation model on
+annotations and imports the predictions back as classified polygons with
+per-class counts. It lives in the [`qupath-extension-hepatocyte/`](qupath-extension-hepatocyte/)
+**git submodule** (its own repository, so its releases and versioning stay
+separate from this pipeline).
+
+```bash
+# Fetch the submodule (if you cloned without --recurse-submodules)
+git submodule update --init qupath-extension-hepatocyte
+
+# Build the extension JAR (requires JDK 21)
+cd qupath-extension-hepatocyte
+./gradlew clean build          # → build/libs/qupath-extension-hepatocyte-0.1.0.jar
+```
+
+Drag the JAR onto QuPath and restart; an `Extensions → Hepatocyte` menu appears
+with **Import slides from folder** and **Run inference on selected annotations**.
+The model runs *outside* QuPath via the Python bridge in [`qupath/`](qupath/), so
+you point the extension at this repo's venv + model in its **Settings** dialog.
+
+There are **two ways** to drive the QuPath workflow — pick one:
+
+| | Where | Best for |
+|---|---|---|
+| Per-session Groovy menu | [`qupath/hepatocyte_menu.groovy`](qupath/) — re-run each QuPath session | The full batch loop (whole-project inference, tissue auto-detect) |
+| Packaged extension | [`qupath-extension-hepatocyte/`](qupath-extension-hepatocyte/) — install the JAR once | A permanent, install-once button for per-region inference |
+
+See **Phase 9** of [`HEPATOCYTE_APP_GUIDE.qmd`](HEPATOCYTE_APP_GUIDE.qmd) (Step 9.E)
+for the full comparison, install, and release details, and
+[`qupath/README.md`](qupath/README.md) for the Python bridge.
+
+---
+
 ## 🤝 Contributing
 
 Contributions, issues, and feature requests are welcome. Feel free to open an issue or submit a pull request.

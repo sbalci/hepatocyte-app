@@ -1251,6 +1251,8 @@ K:\hepatocyte-app\qupath\
 
 The QuPath project itself lives **outside** the source repo at `K:\hepatocyte-app-qupath\` so QuPath's per-image data files (annotations, thumbnails, .qpdata) don't get committed to git.
 
+The `qupath/` scripts above remain the source of truth for the Python bridge that **both** the per-session menu (Step 9.M) and the packaged extension call. The packaged extension itself lives beside `qupath/` in the top-level [`qupath-extension-hepatocyte/`](qupath-extension-hepatocyte/) git submodule (see [Step 9.E](#sec-qupath-extension)) — a standalone Gradle project with its own repository, so its releases and version history stay separate from the pipeline.
+
 ## Step 9.M: Install the Hepatocyte menu (recommended workflow) {#sec-qupath-menu}
 
 After project setup (Step 9.0), the **easiest way to drive the workflow** is to install the `Extensions → Hepatocyte` menu. The menu wraps every step (import slides, run inference, edit settings) into clickable items, so day-to-day use doesn't require touching scripts at all. **Verified working in production** — install once per session, then drive the entire workflow from the menu bar.
@@ -1280,7 +1282,7 @@ After the first run, an **Extensions → Hepatocyte** submenu appears with:
 ## The menu is per-QuPath-session
 QuPath does not auto-load Groovy scripts at startup. **You have to re-run `hepatocyte_menu.groovy` once after each QuPath launch** to reinstall the menu. Settings persist (in the project's config file), so you only re-install the menu wiring, not the configuration.
 
-To make the menu permanent, package the script as a QuPath extension `.jar` — that's a separate (and much bigger) task. The script-based menu is the same approach used by `kaiko-qupath`, `spider-qupath`, and `GrandQC-QuPath`, all of which require re-running their menu scripts each session.
+To make the menu permanent, package the workflow as a QuPath extension `.jar` — **that is now done**: see [Step 9.E](#sec-qupath-extension) for the dedicated `qupath-extension-hepatocyte` submodule, which installs a permanent `Extensions → Hepatocyte` menu (at v0.1.0 it covers *import slides* + *run inference on selection*; the whole-project and tissue-detect items remain menu-only for now). The script-based menu here is the same per-session approach used by `kaiko-qupath`, `spider-qupath`, and `GrandQC-QuPath`, all of which require re-running their menu scripts each session.
 :::
 
 ::: {.callout-tip}
@@ -1323,6 +1325,60 @@ Verified end-to-end on `ANONF23KTK15C_1_1.svs` (20×, MPP 0.504): the same wand 
 
 The target MPP is configurable in the Settings dialog (`Target MPP`) for users who eventually retrain the model at a different scale.
 :::
+
+## Step 9.E: Install as a packaged extension — `qupath-extension-hepatocyte` {#sec-qupath-extension}
+
+Step 9.M's menu is installed by **re-running a Groovy script once per QuPath session**. The "per-session" callout above notes the permanent alternative — *package the workflow as a QuPath extension `.jar`* — and that alternative now exists as a **dedicated, self-contained extension** in the [`qupath-extension-hepatocyte/`](qupath-extension-hepatocyte/) git **submodule** of this repo (its own repository: `github.com/sbalci/qupath-extension-hepatocyte`). Once installed, it registers a **permanent** `Extensions → Hepatocyte` menu that survives QuPath restarts — no per-session script to re-run.
+
+::: {.callout-note}
+## Menu vs. extension — which do I use?
+
+Both drive the **same Python bridge** (`hepatocyte_qupath_inference.py`) and produce identical predictions. They differ only in packaging and, at v0.1.0, feature coverage:
+
+| | Per-session menu (Step 9.M) | Packaged extension (this step) |
+|---|---|---|
+| **Install** | Re-run `hepatocyte_menu.groovy` every QuPath launch | Drop the `.jar` in once; permanent |
+| **Distribution** | A `.groovy` file in this repo | Versioned `.jar` + QuPath extension-manager catalog |
+| **Settings store** | `<project>/config/hepatocyte_config.json` (per project) | `java.util.prefs` node + Settings dialog (per OS user) |
+| **Import slides** | ✅ | ✅ |
+| **Run inference on selection** | ✅ | ✅ |
+| **Whole-project inference** | ✅ | ⏳ *greyed "coming in a later release" — use the menu* |
+| **Tissue auto-detect** | ✅ | ⏳ *greyed — use the menu* |
+
+**Rule of thumb:** for the full unattended whole-cohort loop (tissue-detect → whole-project inference), use the **menu**. For a permanent, per-slide "run the model on this region" button that a non-technical user installs once and forgets, use the **extension**. At v0.1.0 the extension deliberately ships only the two verified interactive steps; the batch items follow in a later release.
+:::
+
+**Get the submodule.** In an existing hepatocyte-app checkout, populate it (the reference lives on whichever `hepatocyte-app` remote has it committed — currently the `sbalci` fork, i.e. `origin`):
+
+```{.bash}
+git submodule update --init qupath-extension-hepatocyte
+# Cloning fresh instead? Add --recurse-submodules to the clone command in Step 1.2.
+```
+
+**Build the JAR** (JDK 21 required; QuPath APIs are fetched from SciJava Maven at build time):
+
+```{.bash}
+cd qupath-extension-hepatocyte
+./gradlew clean build
+# → build/libs/qupath-extension-hepatocyte-0.1.0.jar
+```
+
+**Install into QuPath:** drag `qupath-extension-hepatocyte-0.1.0.jar` onto the QuPath main window (or copy it into your QuPath extensions directory), then restart QuPath. The `Extensions → Hepatocyte` menu appears with *1. Import slides from folder…*, *2. Run inference on selected annotations*, *Settings…*, *Environment check…*, and *About / Help…*.
+
+**Configure** the three paths in `Extensions → Hepatocyte → Settings…` — the venv `python(.exe)`, the bridge script `qupath/hepatocyte_qupath_inference.py`, and the TorchScript model checkpoint (🔒 on request) — then use *Environment check…* to confirm all three resolve before running. Because the bridge imports `morphometry` from this repo, the extension needs a local **hepatocyte-app checkout + venv + model** exactly like the script-based menu: the extension bundles only the Groovy UI, **not** Python or the model.
+
+::: {.callout-important}
+## Release status — build-from-source works today; catalog/JAR download go live on push
+The extension is complete and **builds green** (`./gradlew build`, verified against QuPath 0.6.0), but its GitHub repository has **not been pushed yet**, so the catalog install and the release-`.jar` download are not live. Until it is pushed:
+
+- **Build from source** (above) is the working install path.
+- The GitHub Actions (`build.yml` / `release.yml`) only fire once the submodule is a repository at *its own root* on GitHub — workflows do not run from a subdirectory of the parent repo. Pushing a `v*` tag then builds and publishes the release `.jar`.
+- `catalog.json`'s `main_url` must match the released filename exactly (`qupath-extension-hepatocyte-<version>.jar`) or the extension manager's install 404s — the same class of gotcha as the `.jpeg`-vs-`.jpg` pitfall in Phase 7.
+
+**To activate:** push the submodule to `github.com/sbalci/qupath-extension-hepatocyte`, then push tag `v0.1.0`.
+:::
+
+For the extension's own build/release/citation details, see [`qupath-extension-hepatocyte/README.md`](qupath-extension-hepatocyte/README.md).
 
 ## Step 9.0: Set up the QuPath project (one-time per machine)
 

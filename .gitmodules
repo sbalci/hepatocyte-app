@@ -1,0 +1,3 @@
+[submodule "qupath-extension-hepatocyte"]
+	path = qupath-extension-hepatocyte
+	url = https://github.com/sbalci/qupath-extension-hepatocyte.git
