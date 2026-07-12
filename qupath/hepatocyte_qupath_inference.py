@@ -63,6 +63,14 @@ from shapely.geometry import MultiPolygon as ShapelyMultiPolygon
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.validation import make_valid
 
+# Make the repo root importable so we can reuse morphometry/CellCounter for
+# watershed-based instance separation (the same logic main.py uses for the
+# batch pipeline). Without this, cv2.findContours on a class binary mask
+# merges every touching same-class cell into a single polygon — which is
+# the exact bug that prompted this import.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from morphometry import CellCounter, CellCounterConfig  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Class metadata — same indices and colors as main.py:41-56.
@@ -446,78 +454,108 @@ def mask_to_features(
     parent_id: str | None = None,
     feature_id_prefix: str = "",
 ) -> tuple[list[dict], dict[str, int]]:
-    """Vectorize a class index mask into GeoJSON polygon features.
+    """Vectorize a class index mask into one GeoJSON polygon PER CELL.
 
-    Returns (features, counts_per_class). One feature per non-background
-    connected component above `min_area` square pixels. Coordinates are in
-    SLIDE pixel space (level 0) — caller passes the ROI offset so the
-    polygons land in the right place when QuPath imports them.
+    Per-class watershed instance separation (same algorithm the batch
+    pipeline runs in morphometry/counter.py::CellCounter.count) is applied
+    BEFORE vectorization. Without this step, cv2.findContours on the class
+    binary mask emits one polygon per connected region, which merges every
+    touching same-class hepatocyte into a single highlighted blob — the
+    exact symptom this fix addresses.
 
-    Polygons are cleaned via _contour_to_clean_ring() so the resulting
-    GeoJSON survives QuPath's JTS PrecisionReducer on import.
+    Per non-background class:
+      1. binary = (mask == class_id)
+      2. morphology open/close + remove_small_objects (MaskPreprocessor)
+      3. distance transform + peak_local_max → watershed markers
+      4. watershed → labeled mask (one unique int label per cell)
+      5. cv2.findContours on each label's binary → one contour per cell
+      6. _contour_to_clean_rings → JTS-valid polygon
+
+    Coordinates are in SLIDE pixel space (level 0): caller passes the ROI
+    offset so polygons land in the right place when QuPath imports them.
+    Counts reflect the polygons actually emitted (some can be dropped by
+    the JTS-validity cleanup); they should match the batch pipeline's
+    morphometry_report.xlsx for the same prediction mask.
     """
     features: list[dict] = []
     counts: dict[str, int] = {c["name"]: 0 for c in CLASSES if c["index"] != 0}
     dropped_invalid = 0
-    repaired = 0
     split = 0
+
+    # Watershed-based instance separation — pixel-equivalent to morphometry/.
+    # default_min_cell_area reuses the request's min_area so one knob still
+    # controls "how small a polygon can be"; min_distance stays at the batch
+    # pipeline default (15 px) which is appropriate for cells at the model's
+    # ~0.25 µm/px training scale.
+    index_name_mapping = {
+        c["index"]: c["name"] for c in CLASSES if c["index"] != 0
+    }
+    counter_config = CellCounterConfig(
+        default_min_cell_area=int(min_area),
+    )
+    counter = CellCounter(index_name_mapping, counter_config)
+    _, labeled_masks = counter.count(mask)
 
     for cls in CLASSES:
         idx = cls["index"]
         if idx == 0:
             continue
 
-        binary = (mask == idx).astype(np.uint8) * 255
-        if not binary.any():
+        labeled = labeled_masks.get(idx)
+        if labeled is None or labeled.size == 0:
+            continue
+        max_label = int(labeled.max())
+        if max_label == 0:
             continue
 
-        # CHAIN_APPROX_SIMPLE is more JTS-friendly than CHAIN_APPROX_TC89_KCOS
-        # because it only emits corner points of straight edges. Final
-        # validation is done by shapely in _contour_to_clean_rings.
-        contours, _ = cv2.findContours(
-            binary,
-            cv2.RETR_EXTERNAL,
-            cv2.CHAIN_APPROX_SIMPLE,
-        )
-
-        for c in contours:
-            if cv2.contourArea(c) < min_area:
+        for lbl in range(1, max_label + 1):
+            cell_binary = (labeled == lbl).astype(np.uint8) * 255
+            if not cell_binary.any():
                 continue
 
-            rings = _contour_to_clean_rings(c, x_offset, y_offset, min_area)
-            if not rings:
-                dropped_invalid += 1
-                continue
-            if len(rings) > 1:
-                # cv2 produced a self-intersecting contour and shapely's
-                # make_valid() split it into multiple valid sub-polygons.
-                split += 1
-            elif len(rings) == 1:
-                # If shapely had to repair (validity check would have caught
-                # it earlier), count as repaired for the diagnostic line.
-                pass
+            # CHAIN_APPROX_SIMPLE is more JTS-friendly than CHAIN_APPROX_TC89_KCOS
+            # because it only emits corner points of straight edges. Final
+            # validation is done by shapely in _contour_to_clean_rings.
+            contours, _ = cv2.findContours(
+                cell_binary,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE,
+            )
 
-            for ring in rings:
-                props = {
-                    "objectType": "annotation",
-                    "classification": {
-                        "name": cls["label"],
-                        "color": cls["color"],
-                    },
-                }
-                if parent_id:
-                    props["parent_roi_id"] = parent_id
+            for c in contours:
+                if cv2.contourArea(c) < min_area:
+                    continue
 
-                features.append({
-                    "type": "Feature",
-                    "id": f"{feature_id_prefix}{cls['name']}-{counts[cls['name']]}",
-                    "geometry": {
-                        "type": "Polygon",
-                        "coordinates": [ring],
-                    },
-                    "properties": props,
-                })
-                counts[cls["name"]] += 1
+                rings = _contour_to_clean_rings(c, x_offset, y_offset, min_area)
+                if not rings:
+                    dropped_invalid += 1
+                    continue
+                if len(rings) > 1:
+                    # cv2 produced a self-intersecting contour and shapely's
+                    # make_valid() split it into multiple valid sub-polygons.
+                    split += 1
+
+                for ring in rings:
+                    props = {
+                        "objectType": "annotation",
+                        "classification": {
+                            "name": cls["label"],
+                            "color": cls["color"],
+                        },
+                    }
+                    if parent_id:
+                        props["parent_roi_id"] = parent_id
+
+                    features.append({
+                        "type": "Feature",
+                        "id": f"{feature_id_prefix}{cls['name']}-{counts[cls['name']]}",
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [ring],
+                        },
+                        "properties": props,
+                    })
+                    counts[cls["name"]] += 1
 
     if dropped_invalid or split:
         print(f"    polygon cleanup: dropped {dropped_invalid} degenerate, "
