@@ -39,7 +39,7 @@ class InstanceVisualizer:
         else:
             canvas = cv2.cvtColor(original_image, cv2.COLOR_RGB2BGR)
 
-        # Полупрозрачная заливка
+        # Semi-transparent class fill
         for cid, labeled in labeled_masks.items():
             color = self._bgr(cid)
             overlay = canvas.copy()
@@ -50,7 +50,7 @@ class InstanceVisualizer:
                 0, canvas,
             )
 
-        # Контуры, центроиды, порядковые номера
+        # Contours, centroids, and sequential instance numbers
         for cid, labeled in labeled_masks.items():
             color = self._bgr(cid)
             for region in regionprops(labeled):

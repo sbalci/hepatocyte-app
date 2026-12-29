@@ -4,7 +4,7 @@ from typing import Dict, Set
 
 @dataclass
 class ClassConfig:
-    """Гиперпараметры алгоритма для одного класса."""
+    """Algorithm hyperparameters for a single cell class."""
     min_cell_area: int = 50
     min_distance: int = 10
     morph_kernel_size: int = 3
