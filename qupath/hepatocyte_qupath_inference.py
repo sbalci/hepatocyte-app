@@ -18,7 +18,8 @@ CLI modes:
   3. Environment & model self-test:
        hepatocyte_qupath_inference.py --selftest [model.pth]
 
-Existing request JSON fields remain 100% backward-compatible. All new fields
+Live inference requires valid, effectively isotropic source MPP metadata.
+External imports require explicit destination-grid mpp_um. Other new fields
 (`label_scheme`, `input_mode`, `entropy_threshold`, `confidence_threshold`)
 are optional with sensible defaults.
 """
@@ -199,6 +200,8 @@ DEFAULT_MIN_AREA_PX = 15
 DEFAULT_TISSUE_STD = 10
 DEFAULT_MIN_ROI_SIZE = DEFAULT_PATCH_SIZE
 DEFAULT_TARGET_MPP = 0.25
+# One scalar drives both axes; tolerate only numerical metadata rounding.
+MPP_REL_TOL = 1e-6
 DEFAULT_LABEL_SCHEME = "manuscript"
 DEFAULT_INPUT_MODE = "grayscale"
 DEFAULT_ENTROPY_THRESHOLD = 1.0
@@ -474,7 +477,7 @@ def _compute_cell_morphometrics(
     mpp_um: float,
 ) -> dict[str, float]:
     """Compute calibrated area (um^2), perimeter (um), circularity, elongation, and centroid."""
-    eff_mpp = float(mpp_um) if mpp_um and mpp_um > 0 else DEFAULT_TARGET_MPP
+    eff_mpp = require_positive_mpp(mpp_um, "destination mpp_um")
     try:
         poly = ShapelyPolygon(ring)
         area_px = float(poly.area)
@@ -558,27 +561,46 @@ def rasterize_shape_to_roi_mask(
     return mask
 
 
-def get_slide_mpp(slide: openslide.OpenSlide, fallback: float = DEFAULT_TARGET_MPP) -> float:
-    """Return slide level-0 MPP in um/px if present, else fallback."""
-    for key in ("openslide.mpp-x", "openslide.mpp-y"):
-        try:
-            val = float(slide.properties.get(key, 0) or 0)
-            if val > 0:
-                return val
-        except (TypeError, ValueError):
-            continue
-    return float(fallback)
+class CalibrationError(ValueError):
+    """Physical measurement or model sampling cannot be calibrated safely."""
+
+
+def require_positive_mpp(value: Any, label: str) -> float:
+    """Accept a finite, strictly positive numeric calibration, never a default."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError("boolean")
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise CalibrationError(f"{label} must be a finite positive number; got {value!r}") from None
+    if not math.isfinite(number) or number <= 0:
+        raise CalibrationError(f"{label} must be a finite positive number; got {value!r}")
+    return number
+
+
+def get_slide_mpp_xy(slide: openslide.OpenSlide) -> tuple[float, float]:
+    """Read measured level-0 spacing in both axes; reject unsupported anisotropy."""
+    x = require_positive_mpp(slide.properties.get("openslide.mpp-x"), "OpenSlide mpp-x")
+    y = require_positive_mpp(slide.properties.get("openslide.mpp-y"), "OpenSlide mpp-y")
+    if not math.isclose(x, y, rel_tol=MPP_REL_TOL, abs_tol=0.0):
+        raise CalibrationError(
+            f"Unequal source MPP: X={x} and Y={y} um/px. "
+            "This bridge uses square source pixels; anisotropic resampling and "
+            "morphometry are not supported. Verify calibration before continuing."
+        )
+    return x, y
+
+
+def get_slide_mpp(slide: openslide.OpenSlide) -> float:
+    """Return a common scalar only after both source axes are validated."""
+    x, y = get_slide_mpp_xy(slide)
+    return x + (y - x) / 2.0
 
 
 def compute_mpp_scale(slide: openslide.OpenSlide, target_mpp: float) -> float:
-    """Return read-time scale factor so slide pixels match model training MPP."""
-    try:
-        slide_mpp = float(slide.properties.get("openslide.mpp-x", 0) or 0)
-    except (TypeError, ValueError):
-        slide_mpp = 0.0
-    if slide_mpp <= 0 or target_mpp <= 0:
-        return 1.0
-    return slide_mpp / target_mpp
+    """Use the same verified slide spacing for inference and morphometry."""
+    target = require_positive_mpp(target_mpp, "model target_mpp")
+    return get_slide_mpp(slide) / target
 
 
 def run_roi(
@@ -906,7 +928,7 @@ def mask_to_features(
     min_area: int,
     parent_id: str | None = None,
     feature_id_prefix: str = "",
-    mpp_um: float = DEFAULT_TARGET_MPP,
+    mpp_um: float,
     prob_u8: np.ndarray | None = None,
     prob_ds: int = 1,
     classes: list[dict[str, Any]] | None = None,
@@ -917,6 +939,8 @@ def mask_to_features(
     """Vectorize a class index mask into one GeoJSON polygon PER CELL with exact
     manuscript morphometrics and optional soft-label uncertainty measurements.
     """
+    eff_mpp = require_positive_mpp(mpp_um, "destination mpp_um")
+    sf = require_positive_mpp(scale_factor, "mask-to-destination scale_factor")
     cls_list = classes or CLASSES_MANUSCRIPT
     features: list[dict[str, Any]] = []
     counts: dict[str, int] = {c["name"]: 0 for c in cls_list if c["index"] != 0}
@@ -928,9 +952,7 @@ def mask_to_features(
     counter = CellCounter(index_name_mapping, counter_config)
     _, labeled_masks = counter.count(mask)
 
-    eff_mpp = float(mpp_um) if mpp_um and mpp_um > 0 else DEFAULT_TARGET_MPP
     inv_ds = max(1, int(prob_ds))
-    sf = float(scale_factor) if scale_factor and scale_factor > 0 else 1.0
 
     for cls in cls_list:
         idx = int(cls["index"])
@@ -1302,12 +1324,12 @@ def _find_pipeline_patch_dir(source_path: Path, run_subdir: str | None = None) -
 
 def _import_pipeline_dir(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, dict[str, Any]], dict[str, Any]]:
     """Import predictions from a hepatocyte-app pipeline output directory."""
+    mpp_um = require_positive_mpp(req.get("mpp_um"), "destination mpp_um")
     source_path = Path(req["source_path"])
     run_subdir = req.get("run_subdir")
     patch_dir, kind = _find_pipeline_patch_dir(source_path, run_subdir)
     classes = get_classes(req.get("label_scheme", DEFAULT_LABEL_SCHEME))
     min_area = int(req.get("min_area", DEFAULT_MIN_AREA_PX))
-    mpp_um = float(req.get("mpp_um", DEFAULT_TARGET_MPP))
     rois = req.get("rois") or []
     print(f"pipeline import: {patch_dir} (kind={kind})", flush=True)
 
@@ -1476,6 +1498,7 @@ def _import_pipeline_dir(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
         "patch_dir": str(patch_dir),
         "kind": kind,
         "mpp_um": mpp_um,
+        "calibration_source": "caller-provided destination-grid mpp_um",
         "label_scheme": req.get("label_scheme", DEFAULT_LABEL_SCHEME),
     }
     return all_features, all_counts, all_summaries, meta
@@ -1486,10 +1509,10 @@ def _import_mask_file(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
     source_path = Path(req["source_path"])
     classes = get_classes(req.get("label_scheme", DEFAULT_LABEL_SCHEME))
     min_area = int(req.get("min_area", DEFAULT_MIN_AREA_PX))
-    mpp_um = float(req.get("mpp_um", DEFAULT_TARGET_MPP))
+    mpp_um = require_positive_mpp(req.get("mpp_um"), "destination mpp_um")
     offset_x = int(req.get("offset_x", 0))
     offset_y = int(req.get("offset_y", 0))
-    scale_factor = float(req.get("scale_factor", 1.0))
+    scale_factor = require_positive_mpp(req.get("scale_factor", 1.0), "mask-to-destination scale_factor")
     entropy_threshold = float(req.get("entropy_threshold", DEFAULT_ENTROPY_THRESHOLD))
     confidence_threshold = float(req.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD))
     parent_id = str(req.get("parent_id", source_path.stem))
@@ -1523,6 +1546,7 @@ def _import_mask_file(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         "offset_y": offset_y,
         "scale_factor": scale_factor,
         "mpp_um": mpp_um,
+        "calibration_source": "caller-provided destination-grid mpp_um",
         "has_soft_probabilities": prob_u8 is not None,
         "label_scheme": req.get("label_scheme", DEFAULT_LABEL_SCHEME),
     }
@@ -1534,10 +1558,10 @@ def _import_labelme_json(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
     source_path = Path(req["source_path"])
     classes = get_classes(req.get("label_scheme", DEFAULT_LABEL_SCHEME))
     cls_by_idx = {int(c["index"]): c for c in classes}
-    mpp_um = float(req.get("mpp_um", DEFAULT_TARGET_MPP))
+    mpp_um = require_positive_mpp(req.get("mpp_um"), "destination mpp_um")
     offset_x = float(req.get("offset_x", 0.0))
     offset_y = float(req.get("offset_y", 0.0))
-    scale_factor = float(req.get("scale_factor", 1.0))
+    scale_factor = require_positive_mpp(req.get("scale_factor", 1.0), "mask-to-destination scale_factor")
     consensus_layer = str(req.get("consensus_layer", "labelme") or "labelme").strip()
     extract_image_path = req.get("extract_image_path")
     parent_id = str(req.get("parent_id", source_path.stem))
@@ -1711,6 +1735,7 @@ def _import_labelme_json(req: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
         "consensus_layer": consensus_layer,
         "extracted_image": extracted_img or "",
         "mpp_um": mpp_um,
+        "calibration_source": "caller-provided destination-grid mpp_um",
         "label_scheme": req.get("label_scheme", DEFAULT_LABEL_SCHEME),
     }
     print(f"  parsed {len(features)} polygon(s) from {source_path.name}", flush=True)
@@ -1729,17 +1754,21 @@ def run_import_outputs(request_path: Path, output_path: Path) -> int:
     output_xlsx_path = req.get("output_xlsx_path")
 
     t0 = time.time()
-    if mode == "pipeline_dir":
-        all_features, all_counts, all_summaries, meta = _import_pipeline_dir(req)
-    elif mode == "mask_file":
-        all_features, all_counts, all_summaries, meta = _import_mask_file(req)
-    elif mode == "labelme_json":
-        all_features, all_counts, all_summaries, meta = _import_labelme_json(req)
-    else:
-        print(
-            f"ERROR: unknown import mode '{mode}'. Expected 'pipeline_dir', 'mask_file', or 'labelme_json'.",
-            file=sys.stderr,
-        )
+    try:
+        if mode == "pipeline_dir":
+            all_features, all_counts, all_summaries, meta = _import_pipeline_dir(req)
+        elif mode == "mask_file":
+            all_features, all_counts, all_summaries, meta = _import_mask_file(req)
+        elif mode == "labelme_json":
+            all_features, all_counts, all_summaries, meta = _import_labelme_json(req)
+        else:
+            print(
+                f"ERROR: unknown import mode '{mode}'. Expected 'pipeline_dir', 'mask_file', or 'labelme_json'.",
+                file=sys.stderr,
+            )
+            return 2
+    except CalibrationError as exc:
+        print(f"ERROR: calibration: {exc}", file=sys.stderr)
         return 2
 
     geojson = {
@@ -1840,7 +1869,11 @@ def main() -> int:
     min_area = int(request.get("min_area", DEFAULT_MIN_AREA_PX))
     tissue_std = float(request.get("tissue_std", DEFAULT_TISSUE_STD))
     min_roi_size = int(request.get("min_roi_size", patch_size))
-    target_mpp = float(request.get("target_mpp", DEFAULT_TARGET_MPP))
+    try:
+        target_mpp = require_positive_mpp(request.get("target_mpp", DEFAULT_TARGET_MPP), "model target_mpp")
+    except CalibrationError as exc:
+        print(f"ERROR: calibration: {exc}", file=sys.stderr)
+        return 2
     device_spec = request.get("device", "auto")
     label_scheme = str(request.get("label_scheme", DEFAULT_LABEL_SCHEME))
     input_mode = str(request.get("input_mode", DEFAULT_INPUT_MODE))
@@ -1876,15 +1909,15 @@ def main() -> int:
     print(f"device:       {device}", flush=True)
 
     t0 = time.time()
-    model = load_model(model_path, device)
-    print(f"model loaded in {time.time() - t0:.1f}s", flush=True)
-
     slide = openslide.OpenSlide(slide_path)
-    slide_mpp = target_mpp
     try:
         slide_w, slide_h = slide.level_dimensions[0]
-        slide_mpp = get_slide_mpp(slide, fallback=target_mpp)
-        print(f"slide dims:   {slide_w} x {slide_h} px (mpp={slide_mpp:.4f} um/px)", flush=True)
+        slide_mpp_x, slide_mpp_y = get_slide_mpp_xy(slide)
+        slide_mpp = get_slide_mpp(slide)
+        print(f"slide dims:   {slide_w} x {slide_h} px "
+              f"(OpenSlide level-0 MPP X={slide_mpp_x}, Y={slide_mpp_y} um/px)", flush=True)
+        model = load_model(model_path, device)
+        print(f"model loaded in {time.time() - t0:.1f}s", flush=True)
 
         all_features: list[dict[str, Any]] = []
         all_counts: dict[str, dict[str, int]] = {}
@@ -1961,6 +1994,9 @@ def main() -> int:
             all_features.extend(features)
             all_counts[rid] = counts
             all_summaries[rid] = roi_summary
+    except CalibrationError as exc:
+        print(f"ERROR: calibration: {exc}", file=sys.stderr)
+        return 2
     finally:
         slide.close()
 
@@ -1969,7 +2005,10 @@ def main() -> int:
         "features": all_features,
         "metadata": {
             "slide_path": slide_path,
-            "slide_mpp_um": round(slide_mpp, 5),
+            "slide_mpp_um": slide_mpp,
+            "slide_mpp_x_um": slide_mpp_x,
+            "slide_mpp_y_um": slide_mpp_y,
+            "calibration_source": "OpenSlide level-0 metadata",
             "model_path": model_path,
             "patch_size": patch_size,
             "min_area": min_area,
@@ -2002,7 +2041,10 @@ def main() -> int:
                 features=all_features,
                 classes=classes,
                 metadata={
-                    "slide_mpp_um": round(slide_mpp, 5),
+                    "slide_mpp_um": slide_mpp,
+                    "slide_mpp_x_um": slide_mpp_x,
+                    "slide_mpp_y_um": slide_mpp_y,
+                    "calibration_source": "OpenSlide level-0 metadata",
                     "patch_size": patch_size,
                     "stride": stride,
                     "min_area": min_area,
