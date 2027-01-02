@@ -103,3 +103,6 @@ morphometry/*.xlsx
 # ---------- Logs ----------
 *.log
 logs/
+
+# ---------- Local document database and generated SQLite sidecars ----------
+/.claude/data/healthcare/documents/
